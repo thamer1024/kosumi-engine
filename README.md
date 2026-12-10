@@ -118,7 +118,7 @@ checked only in a CPU emulation so far, and Mac, iPad and Android are not tried 
 
 ## License
 
-MIT. kosumi-engine contains code ported from KataGo, which is under the MIT license, and OpenCL
+MIT ([LICENSE](LICENSE)). kosumi-engine contains code ported from KataGo, which is under the MIT license, and OpenCL
 kernels that KataGo takes from CLBlast (Apache 2.0). Their copyright and license texts are in
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). The networks have their own license, given
 where you download them.

@@ -81,4 +81,4 @@ NVIDIA の計算の種類は、起動のときに NVIDIA のライブラリー�
 
 ## ライセンス
 
-MIT です。kosumi-engine は、MIT ライセンスの KataGo から移したコードと、KataGo が CLBlast から取った OpenCL のカーネル(Apache 2.0)を含みます。それらの著作権とライセンスの全文は [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) にあります。ネットには、落とす所に示された別のライセンスがあります。
+MIT です([LICENSE](LICENSE))。kosumi-engine は、MIT ライセンスの KataGo から移したコードと、KataGo が CLBlast から取った OpenCL のカーネル(Apache 2.0)を含みます。それらの著作権とライセンスの全文は [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) にあります。ネットには、落とす所に示された別のライセンスがあります。
