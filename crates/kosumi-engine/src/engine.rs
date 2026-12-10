@@ -39,6 +39,18 @@ pub(crate) const CPU_MAX_BATCH_SIZE: usize = 1;
 /// The name this engine reports in [`StartInfo::engine_name`].
 pub const ENGINE_NAME: &str = "kosumi-engine";
 
+/// The version of this engine, as it reports it in [`StartInfo::engine_version`].
+///
+/// A caller can read it before [`Engine::start`], for example to tag what it writes
+/// before starting the engine.
+///
+/// # Examples
+///
+/// ```
+/// assert_eq!(kosumi_engine::ENGINE_VERSION, env!("CARGO_PKG_VERSION"));
+/// ```
+pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
+
 /// What KataGo's `analysis` command takes on its command line.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EngineArgs {
@@ -100,7 +112,7 @@ pub enum SkipReason {
 pub struct StartInfo {
     /// [`ENGINE_NAME`], to tell this engine from the KataGo executable.
     pub engine_name: &'static str,
-    /// This crate's version.
+    /// [`ENGINE_VERSION`], this crate's version.
     pub engine_version: &'static str,
     /// The KataGo version whose behavior this engine follows.
     pub katago_version: &'static str,
@@ -364,7 +376,7 @@ impl Engine {
             .collect();
         let info = StartInfo {
             engine_name: ENGINE_NAME,
-            engine_version: env!("CARGO_PKG_VERSION"),
+            engine_version: ENGINE_VERSION,
             katago_version: crate::analysis::KATAGO_VERSION,
             backend,
             device,

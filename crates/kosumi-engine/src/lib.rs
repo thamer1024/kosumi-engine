@@ -22,7 +22,8 @@ mod trials;
 
 pub use analysis::{KATAGO_GIT_HASH, KATAGO_VERSION, ModelInfo};
 pub use engine::{
-    ENGINE_NAME, Engine, EngineArgs, SkipReason, SkippedBackend, StartError, StartInfo,
+    ENGINE_NAME, ENGINE_VERSION, Engine, EngineArgs, SkipReason, SkippedBackend, StartError,
+    StartInfo,
 };
 pub use json_format::to_katago_json;
 pub use messages::take_messages;

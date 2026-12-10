@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use kosumi_engine::{BackendKind, Engine, EngineArgs};
+use kosumi_engine::{BackendKind, ENGINE_VERSION, Engine, EngineArgs};
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -141,6 +141,8 @@ fn start_reports_this_engine() {
     let (engine, info) = Engine::start(&engine_args(), |_| {}).unwrap();
     engine.finish();
     assert_eq!(info.engine_name, "kosumi-engine");
+    // The version a caller reads before starting is the one the started engine reports.
+    assert_eq!(info.engine_version, ENGINE_VERSION);
     assert_eq!(info.katago_version, "1.18.1");
 }
 
