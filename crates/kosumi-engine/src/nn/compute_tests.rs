@@ -341,3 +341,30 @@ fn global_pooling_residual_block() {
     }
     assert_approx_eq("Global pooling residual block", &trunk, &expected);
 }
+
+/// `exp_approx` is within a few ulps of `f32::exp` over its range, and `mish` and `silu`
+/// within 1e-6 (relative, or absolute near 0) of the formulas KataGo writes.
+#[test]
+fn approximate_exp_and_activations_match_the_exact_ones() {
+    let mut worst_exp = 0.0_f64;
+    let (mut worst_mish, mut worst_silu) = (0.0_f32, 0.0_f32);
+    for i in -200_000..=200_000 {
+        #[expect(clippy::cast_precision_loss, reason = "small integers")]
+        let x = i as f32 * 1e-3;
+        if (-87.0..=88.0).contains(&x) {
+            let exact = f64::from(x).exp();
+            worst_exp = worst_exp.max((f64::from(exp_approx(x)) - exact).abs() / exact);
+        }
+        let exact_mish = x * ((x.min(20.0)).exp().ln_1p() + (x.max(20.0) - 20.0)).tanh();
+        worst_mish = worst_mish.max((mish(x) - exact_mish).abs() / exact_mish.abs().max(1.0));
+        let exact_silu = x / ((-x).exp() + 1.0);
+        worst_silu = worst_silu.max((silu(x) - exact_silu).abs() / exact_silu.abs().max(1.0));
+    }
+    assert!(worst_exp < 5e-7, "exp {worst_exp:e}");
+    assert!(worst_mish < 1e-6, "mish {worst_mish:e}");
+    assert!(worst_silu < 1e-6, "silu {worst_silu:e}");
+    assert_eq!(exp_approx(-1000.0), exp_approx(-87.0));
+    assert!(exp_approx(1000.0).is_finite());
+    assert_eq!(mish(1000.0), 1000.0);
+    assert!(mish(-1000.0).abs() < 1e-30);
+}

@@ -149,10 +149,59 @@ fn activate(x: f32, activation: Activation) -> f32 {
     match activation {
         Activation::Identity => x,
         Activation::Relu => x.max(0.0),
-        Activation::Mish => x * ((x.min(20.0)).exp().ln_1p() + (x.max(20.0) - 20.0)).tanh(),
-        Activation::Silu => x / ((-x).exp() + 1.0),
-        Activation::MishScale8 => activate(8.0 * x, Activation::Mish) / 8.0,
+        Activation::Mish => mish(x),
+        Activation::Silu => silu(x),
+        Activation::MishScale8 => mish(8.0 * x) / 8.0,
     }
+}
+
+/// Mish, `x tanh(ln(1 + e^x))`. KataGo's Eigen backend computes it as written, with Eigen's
+/// vectorized `exp`, `log1p` and `tanh`; here `tanh(ln(1 + e^x))` is `n / (n + 2)` with
+/// `n = e^x (e^x + 2)`, the same value from one [`exp_approx`], so that a loop of it is
+/// vectorized (DIFFERENCES.md). `x` is capped at 20 as KataGo caps it, where the factor is 1.
+fn mish(x: f32) -> f32 {
+    let e = exp_approx(x.min(20.0));
+    let n = e * (e + 2.0);
+    x * (n / (n + 2.0))
+}
+
+/// SiLU, `x / (1 + e^-x)`. KataGo `ActivationLayer`, with [`exp_approx`] as in [`mish`].
+fn silu(x: f32) -> f32 {
+    x / (exp_approx(-x) + 1.0)
+}
+
+/// `e^x` in plain arithmetic, so that loops of it are vectorized where `f32::exp` is a call
+/// per value (as `mul_add` would be without FMA in the target). Eigen 3.4 `pexp_float` (`GenericPacketMathFunctions.h`), which KataGo's Eigen
+/// backend uses: `x = m ln 2 + r`, Cephes' polynomial for `e^r`, scaled by `2^m`. Inputs are
+/// clamped to [-87, 88], where `2^m` stays a normal float; `e^-87` is about 1.6e-38.
+fn exp_approx(x: f32) -> f32 {
+    const LN2_HI: f32 = 0.693_359_4;
+    const LN2_LO: f32 = -2.121_944_4e-4;
+    const P: [f32; 6] = [
+        1.987_569_1e-4,
+        1.398_199_9e-3,
+        8.333_452e-3,
+        4.166_579_6e-2,
+        1.666_666_5e-1,
+        // Cephes' 5.0000001201e-1, which is 0.5 in 32 bits.
+        0.5,
+    ];
+    // Adding 1.5 × 2^23 rounds to an integer, which then sits in the low bits.
+    const ROUND: f32 = 12_582_912.0;
+    let x = x.clamp(-87.0, 88.0);
+    let shifted = x * std::f32::consts::LOG2_E + ROUND;
+    let m = shifted - ROUND;
+    let r = (x - m * LN2_HI) - m * LN2_LO;
+    let y = P[1..].iter().fold(P[0], |y, &p| y * r + p);
+    let y = y * (r * r) + r + 1.0;
+    #[expect(
+        clippy::cast_sign_loss,
+        reason = "m + 127 is in 1..=254 after the clamp"
+    )]
+    let scale = f32::from_bits(
+        ((shifted.to_bits().wrapping_sub(ROUND.to_bits()) as i32 + 127) as u32) << 23,
+    );
+    y * scale
 }
 
 /// How the weights of the convolutions and matrix multiplies are held. The computation is
@@ -581,6 +630,19 @@ impl BatchNormLayer {
     }
 
     fn apply(&self, mask: &Mask, input: &[f32], output: &mut [f32]) {
+        // One loop for each activation, so that each is vectorized.
+        match self.activation {
+            Activation::Identity => self.apply_with(mask, input, output, |x| x),
+            Activation::Relu => self.apply_with(mask, input, output, |x| x.max(0.0)),
+            Activation::Mish => self.apply_with(mask, input, output, mish),
+            Activation::Silu => self.apply_with(mask, input, output, silu),
+            Activation::MishScale8 => {
+                self.apply_with(mask, input, output, |x| mish(8.0 * x) / 8.0);
+            }
+        }
+    }
+
+    fn apply_with(&self, mask: &Mask, input: &[f32], output: &mut [f32], act: impl Fn(f32) -> f32) {
         let c = self.scale.len();
         for ((out, inp), &m) in output
             .chunks_exact_mut(c)
@@ -590,7 +652,7 @@ impl BatchNormLayer {
             if m == 1.0 {
                 for (((o, &x), &s), &b) in out.iter_mut().zip(inp).zip(&self.scale).zip(&self.bias)
                 {
-                    *o = activate(x * s + b, self.activation);
+                    *o = act(x * s + b);
                 }
             } else {
                 out.fill(0.0);

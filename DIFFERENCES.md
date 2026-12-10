@@ -105,6 +105,11 @@ mutex. Measured with up to 64 search threads, the single mutex did not slow sear
 
 ## CPU
 
+- Mish and SiLU after batch norms are computed with an `exp` in plain arithmetic, Eigen's
+  `pexp` polynomial, so that the compiler vectorizes them as Eigen does. Mish is written as
+  `x · n / (n + 2)` with `n = eˣ(eˣ + 2)`, the same value as KataGo's
+  `x · tanh(log1p(eˣ))` from one `exp`. With the standard library's `exp`, `log1p` and `tanh`
+  one value at a time, Mish took 70% of an evaluation of the human model.
 - Convolutions follow KataGo's Eigen backend, Winograd tiles included. Matrix products use
   the `gemm` crate, since Eigen cannot be ported.
 - The CPU batch size is 1 where KataGo's is 2. With 4 search threads and 4 server threads, a
