@@ -1,0 +1,1 @@
+{"action":"query_models","id":"m","models":[{"internalName":"b10c128-s1141046784-d204142634","maxBatchSize":2,"name":"/path/to/kosumi-engine/reference/model/kata1-b10c128-s1141046784-d204142634.txt.gz","usesHumanSLProfile":false,"usingFP16":"auto","version":8}]}

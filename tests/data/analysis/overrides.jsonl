@@ -1,0 +1,14 @@
+{"id": "unknown_one", "maxVisits": 1, "moves": [], "rules": "japanese", "komi": 6.5, "boardXSize": 9, "boardYSize": 9, "overrideSettings": {"notAKataGoKey": 3}}
+{"id": "unknown_many", "maxVisits": 1, "moves": [], "rules": "japanese", "komi": 6.5, "boardXSize": 9, "boardYSize": 9, "overrideSettings": {"zzzKey": "a", "cpuctExploration": 1.1, "aaaKey": true, "maxVisits": 5}}
+{"id": "config_key_not_param", "maxVisits": 1, "moves": [], "rules": "japanese", "komi": 6.5, "boardXSize": 9, "boardYSize": 9, "overrideSettings": {"nnCacheSizePowerOfTwo": 10, "logDir": "x"}}
+{"id": "human_no_model", "maxVisits": 1, "moves": [], "rules": "japanese", "komi": 6.5, "boardXSize": 9, "boardYSize": 9, "overrideSettings": {"humanSLProfile": "rank_5k"}}
+{"id": "human_and_unknown", "maxVisits": 1, "moves": [], "rules": "japanese", "komi": 6.5, "boardXSize": 9, "boardYSize": 9, "overrideSettings": {"humanSLProfile": "rank_5k", "fooKey": 1}}
+{"id": "unknown_and_bad", "maxVisits": 1, "moves": [], "rules": "japanese", "komi": 6.5, "boardXSize": 9, "boardYSize": 9, "overrideSettings": {"fooKey": 1, "cpuctExploration": 99}}
+{"id": "turns_warn", "maxVisits": 1, "moves": [["B", "D4"]], "rules": "japanese", "komi": 6.5, "boardXSize": 9, "boardYSize": 9, "analyzeTurns": [0, 1], "overrideSettings": {"fooKey": 1}}
+{"id": "empty_value", "maxVisits": 1, "moves": [], "rules": "japanese", "komi": 6.5, "boardXSize": 9, "boardYSize": 9, "overrideSettings": {"fooKey": ""}}
+{"id": "wide_alias", "maxVisits": 1, "moves": [], "rules": "japanese", "komi": 6.5, "boardXSize": 9, "boardYSize": 9, "overrideSettings": {"wideRootNoise": 0.1, "humanSLChosenMoveProp": 0.5}}
+{"id": "bad_override_bad_visits", "maxVisits": 0, "moves": [], "rules": "japanese", "komi": 6.5, "boardXSize": 9, "boardYSize": 9, "overrideSettings": {"cpuctExploration": 99}}
+{"id": "unknown_bad_visits", "maxVisits": 0, "moves": [], "rules": "japanese", "komi": 6.5, "boardXSize": 9, "boardYSize": 9, "overrideSettings": {"fooKey": 1}}
+{"id": "unknown_bad_avoid", "maxVisits": 1, "moves": [], "rules": "japanese", "komi": 6.5, "boardXSize": 9, "boardYSize": 9, "overrideSettings": {"fooKey": 1}, "avoidMoves": 3}
+{"id": "bad_rules_bad_override", "maxVisits": 1, "moves": [], "rules": "nonsense", "komi": 6.5, "boardXSize": 9, "boardYSize": 9, "overrideSettings": {"cpuctExploration": 99}}
+{"id": "human_bad_pvlen", "maxVisits": 1, "moves": [], "rules": "japanese", "komi": 6.5, "boardXSize": 9, "boardYSize": 9, "overrideSettings": {"humanSLProfile": "rank_5k"}, "analysisPVLen": 0}

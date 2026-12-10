@@ -1,0 +1,6 @@
+# SEED XSIZE YSIZE NUMMOVES MULTI_STONE_SUICIDE : one game of tools/cpp-probe/board_random each
+g1 9 9 400 0
+g2 9 9 400 1
+g3 13 13 500 0
+g4 19 19 700 1
+g5 19 19 900 0

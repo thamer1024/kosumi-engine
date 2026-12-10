@@ -1,0 +1,37 @@
+{"input":"japanese","rules":{"friendlyPassOk":false,"hasButton":false,"ko":"SIMPLE","komi":6.5,"scoring":"TERRITORY","suicide":false,"tax":"SEKI","whiteHandicapBonus":"0"}}
+{"input":"Korean","rules":{"friendlyPassOk":false,"hasButton":false,"ko":"SIMPLE","komi":6.5,"scoring":"TERRITORY","suicide":false,"tax":"SEKI","whiteHandicapBonus":"0"}}
+{"input":"chinese","rules":{"friendlyPassOk":true,"hasButton":false,"ko":"SIMPLE","komi":7.5,"scoring":"AREA","suicide":false,"tax":"NONE","whiteHandicapBonus":"N"}}
+{"input":" Chinese-OGS ","rules":{"friendlyPassOk":true,"hasButton":false,"ko":"POSITIONAL","komi":7.5,"scoring":"AREA","suicide":false,"tax":"NONE","whiteHandicapBonus":"N"}}
+{"input":"chinese_kgs","rules":{"friendlyPassOk":true,"hasButton":false,"ko":"POSITIONAL","komi":7.5,"scoring":"AREA","suicide":false,"tax":"NONE","whiteHandicapBonus":"N"}}
+{"input":"stone scoring","rules":{"friendlyPassOk":true,"hasButton":false,"ko":"SIMPLE","komi":7.5,"scoring":"AREA","suicide":false,"tax":"ALL","whiteHandicapBonus":"0"}}
+{"input":"ancient-territory","rules":{"friendlyPassOk":false,"hasButton":false,"ko":"SIMPLE","komi":6.5,"scoring":"TERRITORY","suicide":false,"tax":"ALL","whiteHandicapBonus":"0"}}
+{"input":"aga","rules":{"friendlyPassOk":true,"hasButton":false,"ko":"SITUATIONAL","komi":7.5,"scoring":"AREA","suicide":false,"tax":"NONE","whiteHandicapBonus":"N-1"}}
+{"input":"AGA-Button","rules":{"friendlyPassOk":true,"hasButton":true,"ko":"SITUATIONAL","komi":7.0,"scoring":"AREA","suicide":false,"tax":"NONE","whiteHandicapBonus":"N-1"}}
+{"input":"french","rules":{"friendlyPassOk":true,"hasButton":false,"ko":"SITUATIONAL","komi":7.5,"scoring":"AREA","suicide":false,"tax":"NONE","whiteHandicapBonus":"N-1"}}
+{"input":"new zealand","rules":{"friendlyPassOk":true,"hasButton":false,"ko":"SITUATIONAL","komi":7.0,"scoring":"AREA","suicide":true,"tax":"NONE","whiteHandicapBonus":"0"}}
+{"input":"tromp-taylor","rules":{"friendlyPassOk":false,"hasButton":false,"ko":"POSITIONAL","komi":7.5,"scoring":"AREA","suicide":true,"tax":"NONE","whiteHandicapBonus":"0"}}
+{"input":"TrompTaylor","rules":{"friendlyPassOk":false,"hasButton":false,"ko":"POSITIONAL","komi":7.5,"scoring":"AREA","suicide":true,"tax":"NONE","whiteHandicapBonus":"0"}}
+{"input":"goe","rules":{"friendlyPassOk":true,"hasButton":false,"ko":"POSITIONAL","komi":7.5,"scoring":"AREA","suicide":true,"tax":"NONE","whiteHandicapBonus":"0"}}
+{"input":"ing","rules":{"friendlyPassOk":true,"hasButton":false,"ko":"POSITIONAL","komi":7.5,"scoring":"AREA","suicide":true,"tax":"NONE","whiteHandicapBonus":"0"}}
+{"error":"Could not parse rules: bogus","input":"bogus"}
+{"error":"Could not parse rules: ","input":""}
+{"input":"koSIMPLEscoreAREAtaxNONEsui1komi7.5","rules":{"friendlyPassOk":false,"hasButton":false,"ko":"SIMPLE","komi":7.5,"scoring":"AREA","suicide":true,"tax":"NONE","whiteHandicapBonus":"0"}}
+{"input":"koPOSITIONALscoringTERRITORYsui0","rules":{"friendlyPassOk":false,"hasButton":false,"ko":"POSITIONAL","komi":6.5,"scoring":"TERRITORY","suicide":false,"tax":"SEKI","whiteHandicapBonus":"0"}}
+{"input":"koSITUATIONALscoreAREAtaxALLsui0button1whbN-1fpok1komi-3","rules":{"friendlyPassOk":true,"hasButton":true,"ko":"SITUATIONAL","komi":-3.0,"scoring":"AREA","suicide":false,"tax":"ALL","whiteHandicapBonus":"N-1"}}
+{"input":"koSPIGHTscoreAREAsui1whbNkomi0.25","rules":{"friendlyPassOk":false,"hasButton":false,"ko":"SPIGHT","komi":0.25,"scoring":"AREA","suicide":true,"tax":"NONE","whiteHandicapBonus":"N"}}
+{"input":"koSIMPLE scoreTERRITORY tax SEKI sui 0 komi 6.5","rules":{"friendlyPassOk":false,"hasButton":false,"ko":"SIMPLE","komi":6.5,"scoring":"TERRITORY","suicide":false,"tax":"SEKI","whiteHandicapBonus":"0"}}
+{"error":"Could not parse rules: kosimple","input":"kosimple"}
+{"error":"Could not parse rules: komi","input":"komi"}
+{"error":"Could not parse rules: komi7.5x","input":"komi7.5x"}
+{"error":"Could not parse rules: koSIMPLEkomi1e6","input":"koSIMPLEkomi1e6"}
+{"input":"{\"ko\":\"SIMPLE\",\"scoring\":\"TERRITORY\"}","rules":{"friendlyPassOk":false,"hasButton":false,"ko":"SIMPLE","komi":6.5,"scoring":"TERRITORY","suicide":true,"tax":"SEKI","whiteHandicapBonus":"0"}}
+{"input":"{\"ko\":\"SIMPLE\",\"score\":\"AREA\",\"tax\":\"ALL\",\"suicide\":false,\"hasButton\":true,\"whiteHandicapBonus\":\"N\",\"friendlyPassOk\":true,\"komi\":5}","rules":{"friendlyPassOk":true,"hasButton":true,"ko":"SIMPLE","komi":5.0,"scoring":"AREA","suicide":false,"tax":"ALL","whiteHandicapBonus":"N"}}
+{"error":"Komi value is not a half-integer or is too extreme","input":"{\"komi\":7.25}"}
+{"error":"Komi value is not a half-integer or is too extreme","input":"{\"komi\":500}"}
+{"input":"{\"komi\":true}","rules":{"friendlyPassOk":false,"hasButton":false,"ko":"POSITIONAL","komi":1.0,"scoring":"AREA","suicide":true,"tax":"NONE","whiteHandicapBonus":"0"}}
+{"input":"{\"hasButton\":true}","rules":{"friendlyPassOk":false,"hasButton":true,"ko":"POSITIONAL","komi":7.0,"scoring":"AREA","suicide":true,"tax":"NONE","whiteHandicapBonus":"0"}}
+{"error":"Could not parse rules: {\"suicide\":\"yes\"}","input":"{\"suicide\":\"yes\"}"}
+{"error":"Rules::parseKoRule: Invalid ko rule: simple","input":"{\"ko\":\"simple\"}"}
+{"error":"Unknown rules option: foo","input":"{\"foo\":1}"}
+{"error":"Could not parse rules: {\"ko\":\"SIMPLE\",","input":"{\"ko\":\"SIMPLE\","}
+{"input":"{}","rules":{"friendlyPassOk":false,"hasButton":false,"ko":"POSITIONAL","komi":7.5,"scoring":"AREA","suicide":true,"tax":"NONE","whiteHandicapBonus":"0"}}

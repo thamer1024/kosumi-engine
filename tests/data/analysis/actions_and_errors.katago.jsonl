@@ -1,0 +1,24 @@
+{"action":"query_version","git_hash":"92ee95c0a4b25fec214da00951ab69e97e207729","id":"v","version":"1.18.1"}
+{"error":"[json.exception.parse_error.101] parse error at line 1, column 1: syntax error while parsing value - invalid literal; last read: 'g' - could not parse input line as json request: garbage"}
+{"error":"[json.exception.parse_error.101] parse error at line 1, column 14: syntax error while parsing object key - unexpected end of input; expected string literal - could not parse input line as json request: {\"id\":\"half\","}
+{"error":"Request line was valid json but was not an object, ignoring: [1,2]"}
+{"error":"Request line was valid json but was not an object, ignoring: \"just a string\""}
+{"error":"Request must have a string \"id\" field"}
+{"error":"Request must have a string \"id\" field"}
+{"error":"'action' field must be 'query_version' or 'query_models' or 'clear_cache' or 'terminate' or 'terminate_all'"}
+{"action":"query_version","git_hash":"92ee95c0a4b25fec214da00951ab69e97e207729","id":"spaces","version":"1.18.1"}
+{"error":"Requests for a terminate action must have a string \"terminateId\" field","field":"terminateId","id":"t"}
+{"error":"Requests for a terminate action must have a string \"terminateId\" field","field":"terminateId","id":"t1"}
+{"error":"If provided, must be an array of integers indicating turns to terminate","field":"turnNumbers","id":"t2"}
+{"error":"If provided, must be an array of integers indicating turns to terminate","field":"turnNumbers","id":"t2b"}
+{"action":"terminate","id":"t2c","terminateId":"x","turnNumbers":[1,2.5,true]}
+{"error":"If provided, must be an array of integers indicating turns to terminate","field":"turnNumbers","id":"t2d"}
+{"action":"terminate","id":"t3","terminateId":"x"}
+{"action":"terminate_all","b":true,"id":"t4","zz":1.5}
+{"error":"If provided, must be an array of integers indicating turns to terminate","field":"turnNumbers","id":"t5"}
+{"action":"terminate_all","id":"t6","turnNumbers":[]}
+{"action":"clear_cache","id":"c","nested":{"z":[1e+30,1e-05,-0.0,100.0,0.1,123456789012345678]}}
+{"action":"query_version","git_hash":"92ee95c0a4b25fec214da00951ab69e97e207729","id":"u","version":"1.18.1","x":1e+30,"y":0.1,"z":"é\u0001\t\"/\\"}
+{"action":"query_version","git_hash":"92ee95c0a4b25fec214da00951ab69e97e207729","id":"dup2","version":"1.18.1"}
+{"action":"query_version","f":1.7976931348623157e+308,"git_hash":"92ee95c0a4b25fec214da00951ab69e97e207729","id":"big","m":-9223372036854775808,"n":18446744073709551615,"s":5e-324,"version":"1.18.1"}
+{"action":"clear_cache","f":[100000000000000.0,1e+15,1e+16,0.0001,1e-05,1.25e-07,123.456,0.4867510795593262,-2.5e-300,1.5e+300,0.30000000000000004,2.0,100.0],"id":"floats"}

@@ -1,0 +1,37 @@
+japanese
+Korean
+chinese
+ Chinese-OGS 
+chinese_kgs
+stone scoring
+ancient-territory
+aga
+AGA-Button
+french
+new zealand
+tromp-taylor
+TrompTaylor
+goe
+ing
+bogus
+
+koSIMPLEscoreAREAtaxNONEsui1komi7.5
+koPOSITIONALscoringTERRITORYsui0
+koSITUATIONALscoreAREAtaxALLsui0button1whbN-1fpok1komi-3
+koSPIGHTscoreAREAsui1whbNkomi0.25
+koSIMPLE scoreTERRITORY tax SEKI sui 0 komi 6.5
+kosimple
+komi
+komi7.5x
+koSIMPLEkomi1e6
+{"ko":"SIMPLE","scoring":"TERRITORY"}
+{"ko":"SIMPLE","score":"AREA","tax":"ALL","suicide":false,"hasButton":true,"whiteHandicapBonus":"N","friendlyPassOk":true,"komi":5}
+{"komi":7.25}
+{"komi":500}
+{"komi":true}
+{"hasButton":true}
+{"suicide":"yes"}
+{"ko":"simple"}
+{"foo":1}
+{"ko":"SIMPLE",
+{}

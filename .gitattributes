@@ -1,0 +1,4 @@
+# Keep LF everywhere, so that a checkout on Windows does not change the test data that is
+# compared byte for byte with KataGo's outputs.
+* text=auto eol=lf
+*.gz binary

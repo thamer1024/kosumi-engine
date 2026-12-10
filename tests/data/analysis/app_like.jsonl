@@ -1,0 +1,13 @@
+{"rules": "japanese", "komi": 6.5, "id": "human_k20", "moves": [["B", "D4"], ["W", "Q16"], ["B", "Q4"], ["W", "D16"]], "boardXSize": 19, "boardYSize": 19, "maxVisits": 1, "includePolicy": true, "overrideSettings": {"humanSLProfile": "rank_20k"}}
+{"rules": "japanese", "komi": 6.5, "id": "human_d9", "moves": [["B", "D4"], ["W", "Q16"], ["B", "Q4"]], "boardXSize": 19, "boardYSize": 19, "maxVisits": 1, "includePolicy": true, "overrideSettings": {"humanSLProfile": "rank_9d"}}
+{"rules": "japanese", "komi": 6.5, "id": "own13", "moves": [["B", "D4"], ["W", "K10"]], "boardXSize": 13, "boardYSize": 13, "maxVisits": 60, "includeOwnership": true, "includeOwnershipStdev": true, "includePolicy": true, "priority": 2}
+{"rules": "japanese", "komi": 6.5, "id": "stones9", "initialStones": [["B", "C3"], ["B", "G7"]], "initialPlayer": "W", "moves": [["W", "E5"]], "boardXSize": 9, "boardYSize": 9, "maxVisits": 50, "priority": 1}
+{"rules": "japanese", "komi": 6.5, "id": "turn19", "moves": [["B", "D4"], ["W", "Q16"], ["B", "Q4"], ["W", "D16"], ["B", "pass"]], "boardXSize": 19, "boardYSize": 19, "maxVisits": 50, "analyzeTurns": [3]}
+{"rules": "japanese", "komi": 6.5, "id": "allow", "moves": [["B", "D4"], ["W", "Q16"]], "boardXSize": 19, "boardYSize": 19, "maxVisits": 50, "allowMoves": [{"player": "B", "moves": ["C3", "R3", "pass"], "untilDepth": 1}]}
+{"rules": "japanese", "komi": 6.5, "id": "ov_explore", "moves": [["B", "D4"], ["W", "Q16"], ["B", "Q4"]], "boardXSize": 19, "boardYSize": 19, "maxVisits": 40, "overrideSettings": {"humanSLProfile": "rank_5k", "humanSLPlaExploreProbWeightful": 0.5, "humanSLOppExploreProbWeightful": 0.5, "humanSLRootExploreProbWeightful": 0.5, "humanSLCpuctPermanent": 0.2}}
+{"rules": "japanese", "komi": 6.5, "id": "ov_misc", "moves": [["B", "D4"], ["W", "Q16"], ["B", "Q4"]], "boardXSize": 19, "boardYSize": 19, "maxVisits": 40, "overrideSettings": {"useUncertainty": false, "subtreeValueBiasFactor": 0.0, "useNoisePruning": false, "reportAnalysisWinratesAs": "WHITE"}}
+{"rules": "japanese", "komi": 6.5, "id": "ov_time", "moves": [["B", "E5"], ["W", "C3"]], "boardXSize": 9, "boardYSize": 9, "maxVisits": 100000, "overrideSettings": {"maxTime": 0.5}}
+{"rules": "japanese", "komi": 6.5, "id": "cancelme", "moves": [], "boardXSize": 19, "boardYSize": 19, "maxVisits": 1000, "priority": -5}
+{"id": "t", "action": "terminate", "terminateId": "cancelme"}
+{"rules": "japanese", "komi": 6.5, "id": "after", "moves": [], "boardXSize": 9, "boardYSize": 9, "maxVisits": 20}
+{"id": "v", "action": "query_version"}

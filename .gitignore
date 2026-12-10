@@ -1,0 +1,9 @@
+/target/
+/reference/
+/logs/
+*.bin.gz
+*.txt.gz
+/build/
+/.venv-cuda/
+/.venv-cuda13/
+/.venv-onnx/

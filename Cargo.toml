@@ -1,0 +1,21 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+edition = "2024"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Dependencies such as gzip run optimized in debug builds, so that tests load models quickly,
+# and this crate is lightly optimized, so that tests evaluate the 384-channel human model in
+# seconds rather than a minute.
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.dev.package.kosumi-engine]
+opt-level = 1

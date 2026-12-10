@@ -1,0 +1,67 @@
+[package]
+name = "kosumi-engine"
+version = "0.1.0"
+description = "Experimental Rust port of the KataGo analysis engine, answering the same JSON queries in-process"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+md-5 = "0.11.0"
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.11.3"
+flate2 = "1.1.11"
+half = "2.7.1"
+gemm = "0.19.0"
+wgpu = { version = "31.0.1", optional = true }
+pollster = { version = "1.0.3", optional = true }
+cudarc = { version = "0.19.10", optional = true, default-features = false, features = [
+    "std",
+    "driver",
+    "nvrtc",
+    "cublas",
+    "cudnn",
+    "cuda-13020",
+    "dynamic-loading",
+] }
+# Loads NVIDIA's runtime libraries when the engine starts (src/nn/nvidia.rs), the version
+# cudarc uses; DIFFERENCES.md.
+libloading = { version = "0.9.1", optional = true }
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+objc2 = { version = "0.6.5", optional = true }
+objc2-foundation = { version = "0.3.2", optional = true }
+objc2-metal = { version = "0.3.2", optional = true }
+objc2-metal-performance-shaders = { version = "0.3.2", optional = true, default-features = false, features = ["std", "MPSCoreTypes"] }
+objc2-metal-performance-shaders-graph = { version = "0.3.2", optional = true }
+
+[build-dependencies]
+cc = { version = "1", optional = true }
+
+[[bin]]
+name = "kosumi-engine"
+path = "src/main.rs"
+
+[features]
+# The wgpu backend (Vulkan, DirectX 12, Metal), DIFFERENCES.md.
+wgpu = ["dep:wgpu", "dep:pollster"]
+# The CUDA backend (NVIDIA, through cudarc: the driver, NVRTC, cuBLAS and cuDNN, loaded when run),
+# DIFFERENCES.md.
+cuda = ["dep:cudarc", "dep:libloading"]
+# The TensorRT backend (NVIDIA, through a C++ shim over TensorRT's ONNX parser), DIFFERENCES.md.
+# Building needs TensorRT's and the CUDA runtime's headers and libraries; see build.rs.
+tensorrt = ["dep:cc", "dep:libloading"]
+# The OpenCL backend, KataGo's OpenCL backend with its kernels, loading OpenCL when run
+# (src/nn/opencl), DIFFERENCES.md.
+opencl = ["dep:libloading"]
+# The Metal backend (Metal Fused, through objc2-metal on Apple's systems), falling back to wgpu
+# where it cannot run, DIFFERENCES.md. Elsewhere it builds the plan and its tests only.
+metal = [
+    "wgpu",
+    "dep:objc2",
+    "dep:objc2-foundation",
+    "dep:objc2-metal",
+    "dep:objc2-metal-performance-shaders",
+    "dep:objc2-metal-performance-shaders-graph",
+]
