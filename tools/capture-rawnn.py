@@ -9,7 +9,7 @@ to OUT.jsonl as soon as it is read: {"id", "symmetry", and each kata-raw-nn key 
 NAN as null}. Positions already in OUT.jsonl are skipped, so an interrupted run resumes.
 Progress goes to logs/capture-rawnn.log (watch with: tail -f logs/capture-rawnn.log).
 
-Uses reference/model/katago (Eigen CPU), the b10c128 model (or --model, a path) and
+Uses build/katago-1.19.0/katago (Eigen CPU), the b10c128 model (or --model, a path) and
 tests/data/config/gtp_rawnn.cfg.
 With --human, also loads the human model and runs kata-raw-human-nn with humanSLProfile
 rank_5k instead.
@@ -27,7 +27,7 @@ HUMAN_MODEL = ROOT / "reference/model/b18c384nbt-humanv0.bin.gz"
 
 class Gtp:
     def __init__(self, human, timeout, model):
-        cmd = ["timeout", "--kill-after=10", str(timeout), str(ROOT / "reference/model/katago"), "gtp",
+        cmd = ["timeout", "--kill-after=10", str(timeout), str(ROOT / "build/katago-1.19.0/katago"), "gtp",
                "-model", str(model), "-config", str(ROOT / "tests/data/config/gtp_rawnn.cfg"),
                "-override-config", f"logDir={ROOT / 'build/katago-logs'}"]
         if human:

@@ -1,5 +1,5 @@
 //! `kosumi-engine analysis`: the same stdin/stdout JSON protocol and the same arguments as
-//! `katago analysis` (KataGo 1.18.1 `cpp/command/analysis.cpp`).
+//! `katago analysis` (KataGo 1.19.0 `cpp/command/analysis.cpp`).
 
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
@@ -8,10 +8,16 @@ use std::process::ExitCode;
 use kosumi_engine::{BackendKind, Engine, EngineArgs};
 
 const USAGE: &str = "Usage: kosumi-engine analysis -model FILE [-human-model FILE] -config FILE \
-                     [-config FILE ...] [-override-config KEYVALUEPAIRS ...]";
+                     [-config FILE ...] [-override-config KEYVALUEPAIRS ...]\n       \
+                     kosumi-engine net-header -model FILE -output DIR";
+/// Not in KataGo: writes a model's header into a folder (`nn::net_header`).
+const NET_HEADER_COMMAND: &str = "net-header";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|c| c == NET_HEADER_COMMAND) {
+        return write_net_header(&args[1..]);
+    }
     let engine_args = match parse_args(&args) {
         Ok(a) => a,
         Err(message) => {
@@ -37,6 +43,13 @@ fn main() -> ExitCode {
     for warning in &info.warnings {
         eprintln!("{warning}");
     }
+    // Not in KataGo: whether settings measured for this machine are in use (`tuning`).
+    let tuning_file = info
+        .tuning
+        .file
+        .as_ref()
+        .map_or(String::new(), |f| format!(" ({})", f.display()));
+    eprintln!("Tuning: {}{tuning_file}", info.tuning.state.label());
     eprintln!(
         "{} {} ({}, KataGo {} compatible, {}): Started, ready to begin handling requests",
         info.engine_name, info.engine_version, info.git_rev, info.katago_version, info.backend
@@ -59,6 +72,43 @@ fn main() -> ExitCode {
     engine.finish();
     print_messages(kosumi_engine::take_messages());
     ExitCode::SUCCESS
+}
+
+/// `net-header -model FILE -output DIR`: writes the model's header into the folder and prints
+/// the file written.
+fn write_net_header(args: &[String]) -> ExitCode {
+    let parsed = parse_net_header_args(args).and_then(|(model, dir)| {
+        kosumi_engine::nn::net_header::write_net_header(&model, &dir).map_err(|e| e.to_string())
+    });
+    match parsed {
+        Ok(path) => {
+            println!("{}", path.display());
+            ExitCode::SUCCESS
+        }
+        Err(message) => {
+            eprintln!("Error: {message}\n{USAGE}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// The model file and the folder of `net-header`'s options.
+fn parse_net_header_args(args: &[String]) -> Result<(PathBuf, PathBuf), String> {
+    let (mut model, mut output) = (None, None);
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        let name = arg.strip_prefix("--").or_else(|| arg.strip_prefix('-'));
+        let value = iter.next().ok_or(format!("missing value for {arg}"));
+        match name {
+            Some("model") => model = Some(PathBuf::from(value?)),
+            Some("output") => output = Some(PathBuf::from(value?)),
+            _ => return Err(format!("unknown argument {arg}")),
+        }
+    }
+    Ok((
+        model.ok_or("-model FILE is required")?,
+        output.ok_or("-output DIR is required")?,
+    ))
 }
 
 /// Writes the library's messages to stderr, where KataGo writes them.
@@ -118,6 +168,20 @@ mod tests {
 
     fn strings(args: &[&str]) -> Vec<String> {
         args.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn net_header_takes_a_model_and_a_folder() {
+        let parsed = parse_net_header_args(&strings(&["-model", "m.bin.gz", "--output", "out"]));
+        assert_eq!(
+            parsed,
+            Ok((PathBuf::from("m.bin.gz"), PathBuf::from("out")))
+        );
+        let error = |args: &[&str]| parse_net_header_args(&strings(args)).unwrap_err();
+        assert_eq!(error(&["-model", "m"]), "-output DIR is required");
+        assert_eq!(error(&["-output", "o"]), "-model FILE is required");
+        assert_eq!(error(&["-model"]), "missing value for -model");
+        assert_eq!(error(&["-bogus", "x"]), "unknown argument -bogus");
     }
 
     #[test]

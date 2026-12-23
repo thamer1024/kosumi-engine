@@ -1,24 +1,57 @@
-{"action":"query_version","git_hash":"92ee95c0a4b25fec214da00951ab69e97e207729","id":"v","version":"1.18.1"}
+{"action":"query_version","git_hash":"c246917335c8537714dcbf5b07a833d1a4552c4f","id":"v","version":"1.19.0"}
 {"error":"[json.exception.parse_error.101] parse error at line 1, column 1: syntax error while parsing value - invalid literal; last read: 'g' - could not parse input line as json request: garbage"}
 {"error":"[json.exception.parse_error.101] parse error at line 1, column 14: syntax error while parsing object key - unexpected end of input; expected string literal - could not parse input line as json request: {\"id\":\"half\","}
 {"error":"Request line was valid json but was not an object, ignoring: [1,2]"}
 {"error":"Request line was valid json but was not an object, ignoring: \"just a string\""}
 {"error":"Request must have a string \"id\" field"}
 {"error":"Request must have a string \"id\" field"}
-{"error":"'action' field must be 'query_version' or 'query_models' or 'clear_cache' or 'terminate' or 'terminate_all'"}
-{"action":"query_version","git_hash":"92ee95c0a4b25fec214da00951ab69e97e207729","id":"spaces","version":"1.18.1"}
+{"error":"'action' field must be 'query_version' or 'query_models' or 'clear_cache' or 'terminate' or 'terminate_all' or 'set_focus'","field":"action","id":"a"}
+{"action":"query_version","git_hash":"c246917335c8537714dcbf5b07a833d1a4552c4f","id":"spaces","version":"1.19.0"}
 {"error":"Requests for a terminate action must have a string \"terminateId\" field","field":"terminateId","id":"t"}
 {"error":"Requests for a terminate action must have a string \"terminateId\" field","field":"terminateId","id":"t1"}
 {"error":"If provided, must be an array of integers indicating turns to terminate","field":"turnNumbers","id":"t2"}
 {"error":"If provided, must be an array of integers indicating turns to terminate","field":"turnNumbers","id":"t2b"}
-{"action":"terminate","id":"t2c","terminateId":"x","turnNumbers":[1,2.5,true]}
+{"error":"If provided, must be an array of integers indicating turns to terminate","field":"turnNumbers","id":"t2c"}
 {"error":"If provided, must be an array of integers indicating turns to terminate","field":"turnNumbers","id":"t2d"}
 {"action":"terminate","id":"t3","terminateId":"x"}
 {"action":"terminate_all","b":true,"id":"t4","zz":1.5}
 {"error":"If provided, must be an array of integers indicating turns to terminate","field":"turnNumbers","id":"t5"}
 {"action":"terminate_all","id":"t6","turnNumbers":[]}
 {"action":"clear_cache","id":"c","nested":{"z":[1e+30,1e-05,-0.0,100.0,0.1,123456789012345678]}}
-{"action":"query_version","git_hash":"92ee95c0a4b25fec214da00951ab69e97e207729","id":"u","version":"1.18.1","x":1e+30,"y":0.1,"z":"é\u0001\t\"/\\"}
-{"action":"query_version","git_hash":"92ee95c0a4b25fec214da00951ab69e97e207729","id":"dup2","version":"1.18.1"}
-{"action":"query_version","f":1.7976931348623157e+308,"git_hash":"92ee95c0a4b25fec214da00951ab69e97e207729","id":"big","m":-9223372036854775808,"n":18446744073709551615,"s":5e-324,"version":"1.18.1"}
+{"action":"query_version","git_hash":"c246917335c8537714dcbf5b07a833d1a4552c4f","id":"u","version":"1.19.0","x":1e+30,"y":0.1,"z":"é\u0001\t\"/\\"}
+{"action":"query_version","git_hash":"c246917335c8537714dcbf5b07a833d1a4552c4f","id":"dup2","version":"1.19.0"}
+{"action":"query_version","f":1.7976931348623157e+308,"git_hash":"c246917335c8537714dcbf5b07a833d1a4552c4f","id":"big","m":-9223372036854775808,"n":18446744073709551615,"s":5e-324,"version":"1.19.0"}
 {"action":"clear_cache","f":[100000000000000.0,1e+15,1e+16,0.0001,1e-05,1.25e-07,123.456,0.4867510795593262,-2.5e-300,1.5e+300,0.30000000000000004,2.0,100.0],"id":"floats"}
+{"action":"terminate","id":"tfloat","terminateId":"x","turnNumbers":[1,2.0]}
+{"error":"If provided, must be an array of integers indicating turns to terminate","field":"turnNumbers","id":"tfrac"}
+{"error":"If provided, must be an array of integers indicating turns to terminate","field":"turnNumbers","id":"tbool"}
+{"error":"If provided, must be an array of integers indicating turns to terminate","field":"turnNumbers","id":"tbig"}
+{"error":"If provided, must be an array of integers indicating turns to terminate","field":"turnNumbers","id":"tu64"}
+{"error":"If provided, must be an array of integers indicating turns to terminate","field":"turnNumbers","id":"tabool"}
+{"error":"Field looks like a typo of 'turnNumbers', so the 'terminate' action was not performed (set warnUnusedFields=false in the config to disable this check)","field":"turnNumber","id":"typo1"}
+{"error":"Field looks like a typo of 'terminateId', so the 'terminate' action was not performed (set warnUnusedFields=false in the config to disable this check)","field":"terminateid","id":"typo2"}
+{"error":"Field looks like a typo of 'turnNumbers', so the 'terminate' action was not performed (set warnUnusedFields=false in the config to disable this check)","field":"TurnNumbers","id":"typo3"}
+{"action":"terminate","id":"notypo","terminateId":"x","trunNumbers":[1]}
+{"action":"terminate","id":"typoOther","targetId":"y","terminateId":"x"}
+{"error":"Field looks like a typo of 'turnNumbers', so the 'terminate_all' action was not performed (set warnUnusedFields=false in the config to disable this check)","field":"turnNumberss","id":"typo4"}
+{"action":"terminate_all","id":"typo5","terminateIds":1}
+{"error":"Field looks like a typo of 'focusMoves', so the 'set_focus' action was not performed (set warnUnusedFields=false in the config to disable this check)","field":"focusMove","id":"typo6"}
+{"error":"Field looks like a typo of 'targetId', so the 'set_focus' action was not performed (set warnUnusedFields=false in the config to disable this check)","field":"targetID","id":"typo7"}
+{"action":"query_version","git_hash":"c246917335c8537714dcbf5b07a833d1a4552c4f","id":"notypo2","turnNumber":[1],"version":"1.19.0"}
+{"error":"Requests for a set_focus action must have a string \"targetId\" field","field":"targetId","id":"f0"}
+{"error":"Requests for a set_focus action must have a string \"targetId\" field","field":"targetId","id":"f1"}
+{"action":"set_focus","id":"f2","targetId":"x"}
+{"error":"If provided, must be an array of integers indicating turns to change the focus of","field":"turnNumbers","id":"f3"}
+{"error":"If provided, must be an array of integers indicating turns to change the focus of","field":"turnNumbers","id":"f4"}
+{"action":"set_focus","focusMoves":["C3","pass"],"focusProb":1,"focusWeights":[3,1],"id":"f5","targetId":"x","turnNumbers":[0,1.0]}
+{"error":"Must be an array of GTP board vertices","field":"focusMoves","id":"f6"}
+{"error":"Must be an array of GTP board vertices","field":"focusMoves","id":"f7"}
+{"error":"Must be an array of GTP board vertices","field":"focusMoves","id":"f8"}
+{"error":"Must be an array of positive numbers with the same length as focusMoves","field":"focusWeights","id":"f9"}
+{"action":"set_focus","focusWeights":[],"id":"f10","targetId":"x"}
+{"error":"Must be an array of positive numbers with the same length as focusMoves","field":"focusWeights","id":"f11"}
+{"error":"Must be an array of positive numbers with the same length as focusMoves","field":"focusWeights","id":"f12"}
+{"error":"Must be a number from 0.0 to 1.0","field":"focusProb","id":"f13"}
+{"error":"Must be a number from 0.0 to 1.0","field":"focusProb","id":"f14"}
+{"error":"Must be a number from 0.0 to 1.0","field":"focusProb","id":"f15"}
+{"action":"set_focus","focusMoves":["Z99","nonsense"],"id":"f16","targetId":"x"}

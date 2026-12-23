@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use cudarc::driver::sys::CUdevice_attribute;
 use cudarc::driver::{CudaContext, CudaFunction};
 use cudarc::nvrtc::Ptx;
 
@@ -11,7 +12,7 @@ use crate::nn::backend::err;
 
 /// The kernels for compute capability 7.5 up to 8.0, the first KataGo's CUDA 13 build supports.
 const PTX_75: &str = include_str!("kernels/katago_kernels.compute_75.ptx");
-/// The kernels for compute capability 8.0 and later, with the tensor-core flash attention.
+/// The kernels for compute capability 8.0 and later, with its faster tensor-core flash attention.
 const PTX_80: &str = include_str!("kernels/katago_kernels.compute_80.ptx");
 /// Each kernel's C++ name (with its template arguments) and its name in the PTX, a tab apart.
 const NAMES: &str = include_str!("kernels/katago_kernels.names.tsv");
@@ -19,6 +20,7 @@ const NAMES: &str = include_str!("kernels/katago_kernels.names.tsv");
 /// KataGo's kernels, loaded on one device, found by their C++ names.
 pub(crate) struct Kernels {
     funcs: HashMap<&'static str, CudaFunction>,
+    num_sms: i32,
 }
 
 impl Kernels {
@@ -34,7 +36,16 @@ impl Kernels {
                 .ok_or_else(|| err(format!("bad kernel name line: {line}")))?;
             funcs.insert(name, module.load_function(lowered).map_err(err)?);
         }
-        Ok(Self { funcs })
+        let num_sms = ctx
+            .attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)
+            .unwrap_or(0);
+        Ok(Self { funcs, num_sms })
+    }
+
+    /// The device's streaming multiprocessors, or 0 if unknown. KataGo 1.19.0
+    /// `cudaandrocmhelpers.inc` `currentDeviceNumSMs`.
+    pub(crate) fn num_sms(&self) -> i32 {
+        self.num_sms
     }
 
     /// The kernel of this C++ name, such as `swiGLUKernel` or `channelConcatKernel<half>`.
@@ -62,6 +73,6 @@ mod tests {
             assert!(lowered.starts_with("_Z"), "{lowered}");
             count += 1;
         }
-        assert_eq!(count, 126);
+        assert_eq!(count, 147);
     }
 }

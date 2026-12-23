@@ -1,4 +1,4 @@
-// Plays a random game with KataGo 1.18.1's Board and prints, after every move, the board state
+// Plays a random game with KataGo 1.19.0's Board and prints, after every move, the board state
 // and the results of the board's analysis functions as one JSON line.
 //
 // Usage: board_random SEED XSIZE YSIZE NUMMOVES MULTI_STONE_SUICIDE(0|1)

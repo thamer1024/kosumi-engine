@@ -1,4 +1,4 @@
-//! KataGo 1.18.1 `cpp/neuralnet/openclhelpers.cpp`: finding the devices, compiling programs,
+//! KataGo 1.19.0 `cpp/neuralnet/openclhelpers.cpp`: finding the devices, compiling programs,
 //! buffers, and enqueueing each kernel with its arguments and work sizes.
 
 use std::ffi::{CString, c_void};
@@ -9,10 +9,11 @@ use half::f16;
 use super::ffi::{
     CL_CONTEXT_PLATFORM, CL_DEVICE_EXTENSIONS, CL_DEVICE_NAME, CL_DEVICE_NOT_FOUND, CL_DEVICE_TYPE,
     CL_DEVICE_TYPE_ACCELERATOR, CL_DEVICE_TYPE_CPU, CL_DEVICE_TYPE_DEFAULT, CL_DEVICE_TYPE_GPU,
-    CL_DEVICE_VENDOR, CL_DEVICE_VERSION, CL_MEM_COPY_HOST_PTR, CL_MEM_READ_ONLY, CL_MEM_READ_WRITE,
-    CL_PLATFORM_NAME, CL_PLATFORM_VENDOR, CL_PLATFORM_VERSION, CL_PROGRAM_BUILD_LOG,
-    CL_QUEUE_PROFILING_ENABLE, CL_TRUE, ClBitfield, ClCommandQueue, ClContext, ClContextProperties,
-    ClDeviceId, ClEvent, ClInt, ClKernel, ClMem, ClPlatformId, ClProgram, ClUint, cl,
+    CL_DEVICE_VENDOR, CL_DEVICE_VENDOR_ID, CL_DEVICE_VERSION, CL_MEM_COPY_HOST_PTR,
+    CL_MEM_READ_ONLY, CL_MEM_READ_WRITE, CL_PLATFORM_NAME, CL_PLATFORM_VENDOR, CL_PLATFORM_VERSION,
+    CL_PROGRAM_BUILD_LOG, CL_QUEUE_PROFILING_ENABLE, CL_TRUE, ClBitfield, ClCommandQueue,
+    ClContext, ClContextProperties, ClDeviceId, ClEvent, ClInt, ClKernel, ClMem, ClPlatformId,
+    ClProgram, ClUint, cl,
 };
 use super::tune_params::{OpenCLTuneParams, XGemmParams};
 use crate::nn::backend::BackendError;
@@ -145,6 +146,31 @@ impl Drop for Kernel {
     fn drop(&mut self) {
         // SAFETY: the kernel was created by `clCreateKernel` and is released once.
         unsafe { (cl().clReleaseKernel)(self.0) };
+    }
+}
+
+/// A `cl_command_queue` of one compute handle, finished and released when dropped. KataGo 1.19.0
+/// `ComputeHandleInternal::commandQueue`.
+pub(crate) struct CommandQueue(pub ClCommandQueue);
+
+impl CommandQueue {
+    /// `clCreateCommandQueue(context, device, 0, &err)`.
+    pub(crate) fn new(context: ClContext, device: ClDeviceId) -> Result<Self, BackendError> {
+        let mut err = 0;
+        // SAFETY: the device belongs to the context.
+        let queue = unsafe { (cl().clCreateCommandQueue)(context, device, 0, &raw mut err) };
+        check_err(err, "clCreateCommandQueue")?;
+        Ok(Self(queue))
+    }
+}
+
+impl Drop for CommandQueue {
+    fn drop(&mut self) {
+        // SAFETY: the queue was created in `new` and is released once.
+        unsafe {
+            (cl().clFinish)(self.0);
+            (cl().clReleaseCommandQueue)(self.0);
+        }
     }
 }
 
@@ -330,6 +356,10 @@ fn c_string(buf: &[u8]) -> String {
     String::from_utf8_lossy(&buf[..end]).into_owned()
 }
 
+/// The least size of a buffer that kernels write, in bytes. KataGo's `createReadWriteBufferBytes`
+/// has the same.
+const MIN_BUFFER_BYTES: usize = 64;
+
 fn create_buffer(
     context: ClContext,
     flags: ClBitfield,
@@ -395,42 +425,41 @@ pub(crate) fn create_read_write_buffer_half(
     )
 }
 
-/// KataGo `OpenCLHelpers::createReadWriteBufferFloat`.
-pub(crate) fn create_read_write_buffer_float(
+/// A read-write buffer of `num_bytes` zero bytes, for the commands that follow on `queue`, which
+/// must run them in order. KataGo `OpenCLHelpers::createReadWriteBufferFloat`,
+/// `createReadWriteBufferHalf` and `createReadWriteBufferBytes`.
+///
+/// The buffer starts as zeros rather than with whatever the device memory held. Some kernels never
+/// write the padding cells of a spatial plane while later kernels still read them, so the padding
+/// must start out finite (KataGo 1.19.0). KataGo copies zeros from the host's memory; here the
+/// device writes them, so that neither this process nor the driver holds a copy of every buffer
+/// in the computer's memory.
+pub(crate) fn create_zeroed_buffer(
     context: ClContext,
-    num_elts: usize,
-) -> Result<Mem, BackendError> {
-    // Minimum allocation size, just in case, to avoid allocations of size 0
-    let num_elts = num_elts.max(32);
-    create_buffer(
-        context,
-        CL_MEM_READ_WRITE,
-        num_elts * size_of::<f32>(),
-        ptr::null_mut(),
-    )
-}
-
-/// KataGo `OpenCLHelpers::createReadWriteBufferHalf`.
-pub(crate) fn create_read_write_buffer_half_uninit(
-    context: ClContext,
-    num_elts: usize,
-) -> Result<Mem, BackendError> {
-    let num_elts = num_elts.max(32);
-    create_buffer(
-        context,
-        CL_MEM_READ_WRITE,
-        num_elts * size_of::<f16>(),
-        ptr::null_mut(),
-    )
-}
-
-/// KataGo `OpenCLHelpers::createReadWriteBufferBytes`.
-pub(crate) fn create_read_write_buffer_bytes(
-    context: ClContext,
+    queue: ClCommandQueue,
     num_bytes: usize,
 ) -> Result<Mem, BackendError> {
-    let num_bytes = num_bytes.max(64);
-    create_buffer(context, CL_MEM_READ_WRITE, num_bytes, ptr::null_mut())
+    // Minimum allocation size, just in case, to avoid allocations of size 0
+    let num_bytes = num_bytes.max(MIN_BUFFER_BYTES);
+    let buf = create_buffer(context, CL_MEM_READ_WRITE, num_bytes, ptr::null_mut())?;
+    // One byte, since the number of bytes must be a multiple of the pattern's.
+    let zero = 0u8;
+    // SAFETY: the buffer has `num_bytes` bytes, and the pattern is copied before this returns.
+    let err = unsafe {
+        (cl().clEnqueueFillBuffer)(
+            queue,
+            buf.0,
+            (&raw const zero).cast(),
+            size_of_val(&zero),
+            0,
+            num_bytes,
+            0,
+            ptr::null(),
+            ptr::null_mut(),
+        )
+    };
+    check_err(err, "clEnqueueFillBuffer")?;
+    Ok(buf)
 }
 
 /// KataGo `OpenCLHelpers::blockingReadBuffer` into floats.
@@ -522,6 +551,8 @@ pub(crate) struct DeviceInfo {
     pub extensions: String,
     pub default_desirability: i32,
     pub supports_fp16_compute: bool,
+    /// Whether the vendor's name or id or the extensions tell of an NVIDIA device.
+    pub is_nvidia: bool,
 }
 
 // SAFETY: platform and device ids may be used from any thread (OpenCL 1.2 appendix A.2).
@@ -533,22 +564,63 @@ unsafe impl Sync for DeviceInfo {}
 const MAX_PLATFORMS: usize = 32;
 /// KataGo `DeviceInfo::MAX_DEVICES`.
 const MAX_DEVICES: usize = 512;
+/// The PCI vendor id of NVIDIA, KataGo `NVIDIA_PCI_VENDOR_ID`.
+const NVIDIA_PCI_VENDOR_ID: ClUint = 0x10DE;
+
+/// Any one of these signs is enough, so that an unusual vendor string alone does not hide an NVIDIA
+/// device. KataGo 1.19.0 `DeviceInfo::isNvidia`.
+fn is_nvidia(vendor: &str, vendor_id: ClUint, extensions: &str) -> bool {
+    vendor.to_lowercase().contains("nvidia")
+        || vendor_id == NVIDIA_PCI_VENDOR_ID
+        || extensions.contains("cl_nv_")
+}
+
+/// The error when every platform had to be skipped, from `getAllDeviceInfosOnSystem`.
+fn no_usable_devices(skipped: &[String]) -> BackendError {
+    let mut msg = "OpenCL: found no usable devices. The OpenCL driver reported errors, so updating or reinstalling the GPU driver may help:".to_owned();
+    for problem in skipped {
+        msg += "\n  ";
+        msg += problem;
+    }
+    BackendError(msg)
+}
+
 /// The buffer for each info string, KataGo `bufLen` in `getAllDeviceInfosOnSystem`.
 const BUF_LEN: usize = 16384;
 
 fn info_string(
     f: impl Fn(usize, *mut c_void, *mut usize) -> ClInt,
 ) -> Result<String, BackendError> {
+    try_info_string(f)?.map_err(|err| {
+        BackendError(format!(
+            "OpenCL error at clGetDeviceInfo, error {}",
+            get_error_message(err)
+        ))
+    })
+}
+
+/// As [`info_string`], with the driver's error code as the inner error.
+fn try_info_string(
+    f: impl Fn(usize, *mut c_void, *mut usize) -> ClInt,
+) -> Result<Result<String, ClInt>, BackendError> {
     let mut buf = vec![0u8; BUF_LEN];
     let mut size_ret = 0;
     let err = f(BUF_LEN, buf.as_mut_ptr().cast(), &raw mut size_ret);
+    if err != 0 {
+        return Ok(Err(err));
+    }
     if size_ret >= BUF_LEN - 1 {
         return Err(BackendError(
             "OpenCL: platform/device info string unexpectedly long, buffer too small".to_owned(),
         ));
     }
-    check_err(err, "clGetPlatformInfo/clGetDeviceInfo")?;
-    Ok(c_string(&buf))
+    Ok(Ok(c_string(&buf)))
+}
+
+/// Whether a device of this type is a CPU and nothing else.
+pub(crate) fn is_only_a_cpu(device_type: ClBitfield) -> bool {
+    let others = CL_DEVICE_TYPE_GPU | CL_DEVICE_TYPE_ACCELERATOR;
+    device_type & CL_DEVICE_TYPE_CPU != 0 && device_type & others == 0
 }
 
 impl DeviceInfo {
@@ -584,19 +656,46 @@ impl DeviceInfo {
         let mut device_ids: Vec<ClDeviceId> = vec![ptr::null_mut(); max_devices];
         let mut platform_ids_for_devices = Vec::new();
         let mut platform_descs_for_devices = Vec::new();
+        // The errors of platforms that were skipped. A broken platform, such as a leftover driver
+        // for other hardware, does not stop devices on other platforms from being used.
+        let mut skipped = Vec::new();
         for (platform_idx, &platform_id) in platform_ids.iter().enumerate() {
             if num_devices_total >= device_ids.len() {
                 break;
             }
             let platform_info = |param| {
                 // SAFETY: the buffer and size pointers come from `info_string`.
-                info_string(|n, p, s| unsafe {
+                try_info_string(|n, p, s| unsafe {
                     (api.clGetPlatformInfo)(platform_id, param, n, p, s)
                 })
             };
-            let name = platform_info(CL_PLATFORM_NAME)?;
-            let vendor = platform_info(CL_PLATFORM_VENDOR)?;
-            let version = platform_info(CL_PLATFORM_VERSION)?;
+            let mut skip = |log: &mut dyn FnMut(String), problem: String| {
+                log(format!("Warning: {problem}, skipping it"));
+                skipped.push(problem);
+            };
+            let mut texts = [const { String::new() }; 3];
+            let mut failed = None;
+            let params = [CL_PLATFORM_NAME, CL_PLATFORM_VENDOR, CL_PLATFORM_VERSION];
+            for (text, param) in texts.iter_mut().zip(params) {
+                match platform_info(param)? {
+                    Ok(t) => *text = t,
+                    Err(err) => {
+                        failed = Some(err);
+                        break;
+                    }
+                }
+            }
+            if let Some(err) = failed {
+                skip(
+                    log,
+                    format!(
+                        "could not query OpenCL platform {platform_idx} ({})",
+                        get_error_message(err)
+                    ),
+                );
+                continue;
+            }
+            let [name, vendor, version] = texts;
             let desc = format!("{name} ({vendor}) ({version})");
             log(format!("Found OpenCL Platform {platform_idx}: {desc}"));
 
@@ -618,11 +717,20 @@ impl DeviceInfo {
                 ));
                 continue;
             }
+            if err != 0 {
+                skip(
+                    log,
+                    format!(
+                        "could not list devices on OpenCL platform {platform_idx} {desc} ({})",
+                        get_error_message(err)
+                    ),
+                );
+                continue;
+            }
             for _ in 0..num_devices {
                 platform_ids_for_devices.push(platform_id);
                 platform_descs_for_devices.push(desc.clone());
             }
-            check_err(err, "clGetDeviceIDs")?;
             num_devices_total += num_devices as usize;
             if num_devices_total > device_ids.len() {
                 return Err(BackendError(format!(
@@ -635,6 +743,9 @@ impl DeviceInfo {
             ));
         }
         device_ids.truncate(num_devices_total);
+        if num_devices_total == 0 && !skipped.is_empty() {
+            return Err(no_usable_devices(&skipped));
+        }
 
         let mut all = Vec::new();
         for (gpu_idx, &device_id) in device_ids.iter().enumerate() {
@@ -644,6 +755,7 @@ impl DeviceInfo {
             };
             let name = device_info(CL_DEVICE_NAME)?;
             let vendor = device_info(CL_DEVICE_VENDOR)?;
+            let vendor_id = device_vendor_id(device_id)?;
             let mut device_type: ClBitfield = 0;
             let mut size_ret = 0;
             // SAFETY: the value has the size given.
@@ -674,6 +786,7 @@ impl DeviceInfo {
                 platform_id: platform_ids_for_devices[gpu_idx],
                 platform_desc: platform_descs_for_devices[gpu_idx].clone(),
                 supports_fp16_compute: extensions.contains("cl_khr_fp16"),
+                is_nvidia: is_nvidia(&vendor, vendor_id, &extensions),
                 name,
                 vendor,
                 device_type,
@@ -684,6 +797,29 @@ impl DeviceInfo {
         }
         Ok(all)
     }
+}
+
+/// `CL_DEVICE_VENDOR_ID` of a device, from `getAllDeviceInfosOnSystem`.
+fn device_vendor_id(device_id: ClDeviceId) -> Result<ClUint, BackendError> {
+    let mut vendor_id: ClUint = 0;
+    let mut size_ret = 0;
+    // SAFETY: the value has the size given.
+    let err = unsafe {
+        (cl().clGetDeviceInfo)(
+            device_id,
+            CL_DEVICE_VENDOR_ID,
+            size_of::<ClUint>(),
+            (&raw mut vendor_id).cast(),
+            &raw mut size_ret,
+        )
+    };
+    if size_ret > size_of::<ClUint>() {
+        return Err(BackendError(format!(
+            "OpenCL: device vendor id info returned unexpected size {size_ret}"
+        )));
+    }
+    check_err(err, "clGetDeviceInfo")?;
+    Ok(vendor_id)
 }
 
 /// The desirability for this device for default device selection, from
@@ -737,7 +873,7 @@ pub(crate) struct InitializedDevice {
 }
 
 /// KataGo `DevicesContext`: a context per device used, as KataGo makes one per device even on
-/// the same platform, and one command queue per device, shared by its compute handles.
+/// the same platform, and one command queue per device, for the tuner.
 pub(crate) struct DevicesContext {
     /// Index of the default device to use if not specified (user-provided gpuIdx == -1)
     pub default_gpu_idx: i32,
@@ -1510,6 +1646,29 @@ pub(crate) fn do_spatial_rms_norm_apply(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cpu_is_told_from_a_gpu() {
+        assert!(is_only_a_cpu(CL_DEVICE_TYPE_CPU));
+        assert!(is_only_a_cpu(CL_DEVICE_TYPE_CPU | CL_DEVICE_TYPE_DEFAULT));
+        assert!(!is_only_a_cpu(CL_DEVICE_TYPE_GPU));
+        assert!(!is_only_a_cpu(CL_DEVICE_TYPE_CPU | CL_DEVICE_TYPE_GPU));
+    }
+
+    #[test]
+    fn any_sign_tells_of_an_nvidia_device() {
+        assert!(is_nvidia("NVIDIA Corporation", 0, ""));
+        assert!(is_nvidia("Microsoft", 0x10DE, ""));
+        assert!(is_nvidia("Microsoft", 0, "cl_khr_fp16 cl_nv_pragma_unroll"));
+        assert!(!is_nvidia("Advanced Micro Devices", 0x1002, "cl_khr_fp16"));
+    }
+
+    #[test]
+    fn the_error_names_each_skipped_platform() {
+        let e = no_usable_devices(&["one".to_owned(), "two".to_owned()]).0;
+        assert!(e.starts_with("OpenCL: found no usable devices."), "{e}");
+        assert!(e.ends_with(":\n  one\n  two"), "{e}");
+    }
 
     #[test]
     fn power_of_2ify_matches_katago() {

@@ -1,9 +1,10 @@
-// Plays a random game with KataGo 1.18.1's BoardHistory, as history_random does, and prints,
+// Plays a random game with KataGo 1.19.0's BoardHistory, as history_random does, and prints,
 // for every position, the NN input features of NNInputs::fillRowV7 and NNInputs::getHash as
 // one JSON line.
 //
-// Usage: nninputs_random SEED SIZE RULES NUMMOVES PASS_PERCENT PREVENT_ENCORE NNLEN
+// Usage: nninputs_random SEED SIZE RULES NUMMOVES PASS_PERCENT PREVENT_ENCORE NNLEN BREAK_KO_PERCENT
 //   NNLEN: the net's board length (SIZE up to 19).
+//   BREAK_KO_PERCENT: how often a move that only the ko rule forbids is played when there is one.
 // Each position uses one of several MiscNNInputParams variants, chosen by its index mod 6,
 // so that every input parameter is covered.
 #include "core/global.h"
@@ -57,8 +58,8 @@ static json describe(const Board& board, const BoardHistory& hist, int nnLen, in
 }
 
 int main(int argc, const char* argv[]) {
-  if(argc != 8) {
-    std::cerr << "Usage: nninputs_random SEED SIZE RULES NUMMOVES PASS_PERCENT PREVENT_ENCORE NNLEN" << std::endl;
+  if(argc != 9) {
+    std::cerr << "Usage: nninputs_random SEED SIZE RULES NUMMOVES PASS_PERCENT PREVENT_ENCORE NNLEN BREAK_KO_PERCENT" << std::endl;
     return 2;
   }
   Board::initHash();
@@ -69,6 +70,7 @@ int main(int argc, const char* argv[]) {
   int passPercent = Global::stringToInt(argv[5]);
   bool preventEncore = Global::stringToInt(argv[6]) != 0;
   int nnLen = Global::stringToInt(argv[7]);
+  int breakKoPercent = Global::stringToInt(argv[8]);
 
   Board board(size, size);
   BoardHistory hist(board, P_BLACK, rules, 0, BoardHistoryModes());
@@ -89,6 +91,17 @@ int main(int argc, const char* argv[]) {
           if(hist.isLegal(board, loc, pla))
             candidates.push_back(loc);
         }
+    }
+    if(breakKoPercent > 0 && (int)rand.nextUInt(100) < breakKoPercent) {
+      std::vector<Loc> koBreaking;
+      for(int y = 0; y < size; y++)
+        for(int x = 0; x < size; x++) {
+          Loc loc = Location::getLoc(x, y, size);
+          if(!hist.isLegal(board, loc, pla) && board.isLegalIgnoringKo(loc, pla, rules.multiStoneSuicideLegal))
+            koBreaking.push_back(loc);
+        }
+      if(!koBreaking.empty())
+        candidates = koBreaking;
     }
     Loc loc;
     if(candidates.empty() || (int)rand.nextUInt(100) < passPercent)

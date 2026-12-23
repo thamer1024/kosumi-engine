@@ -1,12 +1,12 @@
 //! Reading KataGo `.cfg` files.
 //!
-//! Same format and override rules as KataGo 1.18.1 `cpp/core/config_parser.cpp` `ConfigParser`,
+//! Same format and override rules as KataGo 1.19.0 `cpp/core/config_parser.cpp` `ConfigParser`,
 //! so that one config file works with both this engine and KataGo. Keys this engine does not
 //! use are kept and ignored, never rejected.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
 /// An error while reading a config file or applying overrides.
@@ -127,26 +127,36 @@ pub(crate) fn cpp_g6(x: f64) -> String {
 
 /// Keys that exclude each other when given as overrides: giving one side removes the other.
 ///
-/// KataGo 1.18.1 `cpp/program/setup.cpp` `Setup::getMutexKeySets`.
-const MUTEX_KEY_SETS: &[(&[&str], &[&str])] = &[(
-    &["rules"],
-    &[
-        "koRule",
-        "scoringRule",
-        "multiStoneSuicideLegal",
-        "taxRule",
-        "hasButton",
-        "whiteBonusPerHandicapStone",
-        "friendlyPassOk",
-        "whiteHandicapBonus",
-    ],
-)];
+/// KataGo 1.19.0 `cpp/program/setup.cpp` `Setup::getMutexKeySets`.
+const MUTEX_KEY_SETS: &[(&[&str], &[&str])] = &[
+    (
+        &["rules"],
+        &[
+            "koRule",
+            "scoringRule",
+            "multiStoneSuicideLegal",
+            "taxRule",
+            "hasButton",
+            "whiteBonusPerHandicapStone",
+            "friendlyPassOk",
+            "whiteHandicapBonus",
+        ],
+    ),
+    // The analysis engine's alias of the first.
+    (
+        &["numSearchThreads"],
+        &["numSearchThreadsPerAnalysisThread"],
+    ),
+    // The second is the older form of the first.
+    (&["whiteHandicapBonus"], &["whiteBonusPerHandicapStone"]),
+];
 
 /// The key-value pairs of a KataGo config, after includes and overrides, and the keys
 /// read so far.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Config {
     file_name: String,
+    overrides_applied: bool,
     key_values: BTreeMap<String, String>,
     used_keys: UsedKeys,
 }
@@ -179,19 +189,14 @@ impl Eq for UsedKeys {}
 impl Config {
     /// Reads a config file, following `@include` lines.
     ///
-    /// KataGo 1.18.1 `ConfigParser::initialize(const string&)`.
+    /// KataGo 1.19.0 `ConfigParser::initialize(const string&)`.
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
         let file_name = path.as_ref().to_string_lossy().into_owned();
         let mut reader = Reader::default();
-        if let Some(base_dir) = extract_base_dir(&file_name) {
-            reader.base_dirs.push(base_dir.to_owned());
-        }
-        reader.root_file_name.clone_from(&file_name);
-        reader.cur_filename.clone_from(&file_name);
-        let text = read_file(&file_name)?;
-        reader.read_content(&text)?;
+        reader.read_file(&file_name, &file_name)?;
         Ok(Self {
             file_name,
+            overrides_applied: false,
             key_values: reader.key_values,
             used_keys: UsedKeys::default(),
         })
@@ -200,37 +205,38 @@ impl Config {
     /// Parses config text that has no file. `@include` paths are relative to the current
     /// directory.
     ///
-    /// KataGo 1.18.1 `ConfigParser::initialize(istream&)`.
+    /// KataGo 1.19.0 `ConfigParser::initialize(istream&)`.
     pub fn parse_str(text: &str) -> Result<Self, ConfigError> {
         let mut reader = Reader::default();
         reader.read_content(text)?;
         Ok(Self {
             file_name: String::new(),
+            overrides_applied: false,
             key_values: reader.key_values,
             used_keys: UsedKeys::default(),
         })
     }
 
     /// Reads another config file whose keys replace the keys read so far, as KataGo does for
-    /// a second `-config` argument.
+    /// a second `-config` argument. A key it sets also removes those that it excludes.
     ///
-    /// KataGo 1.18.1 `ConfigParser::overrideKeys(const string&)`.
+    /// KataGo 1.19.0 `ConfigParser::overrideKeys(const string&, const vector& mutexKeySets)`.
     pub fn override_from_file(&mut self, path: impl AsRef<Path>) -> Result<(), ConfigError> {
-        let fname = path.as_ref().to_string_lossy().into_owned();
-        let mut reader = Reader {
-            root_file_name: self.file_name.clone(),
-            key_values: std::mem::take(&mut self.key_values),
-            ..Reader::default()
-        };
-        let result = reader.process_included_file(&fname);
-        self.key_values = reader.key_values;
-        result
+        self.override_with(Self::from_file(path)?);
+        Ok(())
+    }
+
+    /// Lets the keys of `other`, read from a file, replace the keys read so far, as
+    /// [`Self::override_from_file`] does.
+    pub(crate) fn override_with(&mut self, other: Self) {
+        self.erase_mutex_key_conflicts(&other.key_values);
+        self.key_values.extend(other.key_values);
     }
 
     /// Applies a `-override-config` argument such as `"maxVisits=10, rules=japanese"`.
     ///
     /// An empty value removes the key. Giving `rules` removes the detailed rule keys and the
-    /// other way around. KataGo 1.18.1 `KataGoCommandLine::maybeApplyOverrideConfigArg`.
+    /// other way around. KataGo 1.19.0 `KataGoCommandLine::maybeApplyOverrideConfigArg`.
     pub fn apply_override_arg(&mut self, comma_separated: &str) -> Result<(), ConfigError> {
         if comma_separated.is_empty() {
             return Ok(());
@@ -242,22 +248,9 @@ impl Config {
 
     /// Applies key-value overrides with the mutually exclusive rule keys.
     ///
-    /// KataGo 1.18.1 `ConfigParser::overrideKeys(const map&, const vector& mutexKeySets)`.
+    /// KataGo 1.19.0 `ConfigParser::overrideKeys(const map&, const vector& mutexKeySets)`.
     pub fn apply_overrides(&mut self, new_key_values: &BTreeMap<String, String>) {
-        for (a, b) in MUTEX_KEY_SETS {
-            let has_a = a.iter().any(|k| new_key_values.contains_key(*k));
-            let has_b = b.iter().any(|k| new_key_values.contains_key(*k));
-            if has_a {
-                for k in *b {
-                    self.key_values.remove(*k);
-                }
-            }
-            if has_b {
-                for k in *a {
-                    self.key_values.remove(*k);
-                }
-            }
-        }
+        self.erase_mutex_key_conflicts(new_key_values);
         for (key, value) in new_key_values {
             if value.is_empty() {
                 self.key_values.remove(key);
@@ -265,12 +258,30 @@ impl Config {
                 self.key_values.insert(key.clone(), value.clone());
             }
         }
-        self.file_name += " and/or command-line and query overrides";
+        self.overrides_applied = true;
+    }
+
+    /// Removes the keys that those set to a value in `new_key_values` exclude. An empty value
+    /// deletes its key, which excludes nothing. KataGo 1.19.0
+    /// `ConfigParser::eraseMutexKeyConflicts`.
+    fn erase_mutex_key_conflicts(&mut self, new_key_values: &BTreeMap<String, String>) {
+        let sets_any_of = |keys: &[&str]| {
+            keys.iter()
+                .any(|k| new_key_values.get(*k).is_some_and(|v| !v.is_empty()))
+        };
+        for (a, b) in MUTEX_KEY_SETS {
+            for (keys, excluded) in [(a, b), (b, a)] {
+                if sets_any_of(keys) {
+                    self.key_values
+                        .retain(|k, _| !excluded.contains(&k.as_str()));
+                }
+            }
+        }
     }
 
     /// Renames a key, failing when both names are present.
     ///
-    /// KataGo 1.18.1 `ConfigParser::applyAlias`.
+    /// KataGo 1.19.0 `ConfigParser::applyAlias`.
     pub fn apply_alias(
         &mut self,
         map_this_key: &str,
@@ -298,8 +309,25 @@ impl Config {
     }
 
     /// The file name, with KataGo's note appended when overrides were applied.
-    pub fn file_name(&self) -> &str {
-        &self.file_name
+    pub fn file_name(&self) -> String {
+        let note = if self.overrides_applied {
+            " and/or command-line and query overrides"
+        } else {
+            ""
+        };
+        format!("{}{note}", self.file_name)
+    }
+
+    /// Where the values are from, to end an error message with. KataGo 1.19.0
+    /// `ConfigParser::sourceDescription`.
+    fn source_description(&self) -> String {
+        if !self.file_name.is_empty() {
+            format!(" in config file {}", self.file_name())
+        } else if self.overrides_applied {
+            " in command-line and query overrides".to_owned()
+        } else {
+            String::new()
+        }
     }
 
     /// Whether the key is present.
@@ -323,6 +351,11 @@ impl Config {
             .extend(self.key_values.keys().cloned());
     }
 
+    /// Makes a key count as not read yet. KataGo 1.19.0 `ConfigParser::unsetUsedKey`.
+    pub(crate) fn unset_used_key(&self, key: &str) {
+        self.used_keys.lock().remove(key);
+    }
+
     /// The keys present but never read, sorted. KataGo `ConfigParser::unusedKeys`.
     pub fn unused_keys(&self) -> Vec<String> {
         let used = self.used_keys.lock();
@@ -344,8 +377,8 @@ impl Config {
             "true" => Ok(true),
             "false" => Ok(false),
             _ => Err(ConfigError::Parse(format!(
-                "Could not parse '{value}' as bool for key '{key}' in config file {}",
-                self.file_name
+                "Could not parse '{value}' as bool for key '{key}'{}",
+                self.source_description()
             ))),
         }
     }
@@ -357,14 +390,14 @@ impl Config {
     ///
     /// The key is missing or the value is not a bool or `auto`, with KataGo's message.
     pub fn get_enabled(&self, key: &str) -> Result<Option<bool>, ConfigError> {
-        let value = self.get_string(key)?;
-        match value {
+        let value = trim(self.get_string(key)?).to_ascii_lowercase();
+        match value.as_str() {
             "1" | "t" | "true" | "enabled" | "y" | "yes" => Ok(Some(true)),
             "0" | "f" | "false" | "disabled" | "n" | "no" => Ok(Some(false)),
             "auto" => Ok(None),
             _ => Err(ConfigError::Parse(format!(
-                "Could not parse '{value}' as bool or auto for key '{key}' in config file {}",
-                self.file_name
+                "Could not parse '{value}' as bool or auto for key '{key}'{}",
+                self.source_description()
             ))),
         }
     }
@@ -399,8 +432,8 @@ impl Config {
         let value = self.get_string(key)?;
         let x = parse_cpp_double(value).ok_or_else(|| {
             ConfigError::Parse(format!(
-                "Could not parse '{value}' as double for key '{key}' in config file {}",
-                self.file_name
+                "Could not parse '{value}' as double for key '{key}'{}",
+                self.source_description()
             ))
         })?;
         self.check_range(key, x, min, max)?;
@@ -417,8 +450,8 @@ impl Config {
         let value = self.get_string(key)?;
         let x = parse_cpp_float(value).ok_or_else(|| {
             ConfigError::Parse(format!(
-                "Could not parse '{value}' as float for key '{key}' in config file {}",
-                self.file_name
+                "Could not parse '{value}' as float for key '{key}'{}",
+                self.source_description()
             ))
         })?;
         self.check_range(key, f64::from(x), f64::from(min), f64::from(max))?;
@@ -438,10 +471,10 @@ impl Config {
         assert!(min <= max, "empty range");
         if x < min || x > max {
             return Err(ConfigError::Parse(format!(
-                "Key '{key}' must be in the range {} to {} in config file {}",
+                "Key '{key}' must be in the range {} to {}{}",
                 cpp_g6(min),
                 cpp_g6(max),
-                self.file_name
+                self.source_description()
             )));
         }
         Ok(())
@@ -455,14 +488,14 @@ impl Config {
             parse_cpp_integer(value).filter(|x| kind != "int" || i32::try_from(*x).is_ok());
         let x = parsed.ok_or_else(|| {
             ConfigError::Parse(format!(
-                "Could not parse '{value}' as {kind} for key '{key}' in config file {}",
-                self.file_name
+                "Could not parse '{value}' as {kind} for key '{key}'{}",
+                self.source_description()
             ))
         })?;
         if x < min || x > max {
             return Err(ConfigError::Parse(format!(
-                "Key '{key}' must be in the range {min} to {max} in config file {}",
-                self.file_name
+                "Key '{key}' must be in the range {min} to {max}{}",
+                self.source_description()
             )));
         }
         Ok(x)
@@ -472,8 +505,8 @@ impl Config {
     fn get_string(&self, key: &str) -> Result<&str, ConfigError> {
         self.get(key).ok_or_else(|| {
             ConfigError::Parse(format!(
-                "Could not find key '{key}' in config file {}",
-                self.file_name
+                "Could not find key '{key}'{}",
+                self.source_description()
             ))
         })
     }
@@ -486,30 +519,57 @@ impl Config {
     }
 }
 
-/// Parses `key=value, key=value`.
+/// Parses `key=value, key=value`. A value that starts with a double quote ends at the next one
+/// and may hold commas, with the escapes of [`parse_quoted`].
 ///
-/// KataGo 1.18.1 `ConfigParser::parseCommaSeparated`.
+/// KataGo 1.19.0 `ConfigParser::parseCommaSeparated`.
 pub fn parse_comma_separated(text: &str) -> Result<BTreeMap<String, String>, ConfigError> {
+    let fail = |problem: &str, s: &str| {
+        Err(ConfigError::Parse(format!(
+            "Could not parse kv pair, {problem}:{s}"
+        )))
+    };
     let mut key_values = BTreeMap::new();
-    for piece in text.split(',') {
-        let s = trim(piece);
-        if s.is_empty() {
+    let mut rest = text;
+    while !rest.is_empty() {
+        let item = rest;
+        let separator = item.find(['=', ',']).unwrap_or(item.len());
+        let key = trim(&item[..separator]);
+        if !item[separator..].starts_with('=') {
+            if !key.is_empty() {
+                return fail("could not find '=' in", key);
+            }
+            rest = item.get(separator + 1..).unwrap_or_default();
             continue;
         }
-        let Some((key, value)) = s.split_once('=') else {
-            return Err(ConfigError::Parse(format!(
-                "Could not parse kv pair, could not find '=' in:{s}"
-            )));
+        let after_equals = item[separator + 1..].trim_start_matches(WHITESPACE);
+        let (value, after_value) = if let Some(inside) = after_equals.strip_prefix('"') {
+            let Some((value, end)) = parse_quoted(inside) else {
+                return fail("missing closing double quote in", item);
+            };
+            let after = inside[end..].trim_start_matches(WHITESPACE);
+            if !after.is_empty() && !after.starts_with(',') {
+                return fail(
+                    "unexpected characters after closing double quote in",
+                    after_equals,
+                );
+            }
+            (value, after)
+        } else {
+            let end = after_equals.find(',').unwrap_or(after_equals.len());
+            let (value, after) = after_equals.split_at(end);
+            (trim(value).to_owned(), after)
         };
-        key_values.insert(trim(key).to_owned(), trim(value).to_owned());
+        key_values.insert(key.to_owned(), value);
+        rest = after_value.strip_prefix(',').unwrap_or_default();
     }
     Ok(key_values)
 }
 
-/// The whitespace that KataGo trims. KataGo 1.18.1 `cpp/core/global.h` `Global::trim`.
+/// The whitespace that KataGo trims. KataGo 1.19.0 `cpp/core/global.h` `Global::trim`.
 const WHITESPACE: &[char] = &[' ', '\t', '\r', '\n', '\u{0b}', '\u{0c}'];
 
-/// KataGo 1.18.1 `Global::trim` with the default delimiters.
+/// KataGo 1.19.0 `Global::trim` with the default delimiters.
 pub(crate) fn trim(s: &str) -> &str {
     s.trim_matches(WHITESPACE)
 }
@@ -528,18 +588,27 @@ fn read_file(path: &str) -> Result<String, ConfigError> {
 
 /// The directory part of a path including the last slash.
 ///
-/// KataGo 1.18.1 `ConfigParser::extractBaseDir`.
+/// KataGo 1.19.0 `ConfigParser::extractBaseDir`.
 fn extract_base_dir(fname: &str) -> Option<&str> {
     fname.rfind(['/', '\\']).map(|slash| &fname[..=slash])
+}
+
+/// Whether the path starts at a root or a drive. KataGo 1.19.0 `FileUtils::isAbsolutePath`.
+fn is_absolute_path(path: &str) -> bool {
+    matches!(
+        Path::new(path).components().next(),
+        Some(Component::Prefix(_) | Component::RootDir)
+    )
 }
 
 /// The state of one read of a config and its includes.
 #[derive(Default)]
 struct Reader {
-    root_file_name: String,
     key_values: BTreeMap<String, String>,
-    base_dirs: Vec<String>,
-    included_files: Vec<String>,
+    /// The file being read and those that include it, without links and `..`.
+    open_files: Vec<PathBuf>,
+    /// The directory of the file being read, with its last slash.
+    base_dir: String,
     cur_filename: String,
     cur_line_num: usize,
 }
@@ -553,35 +622,35 @@ impl Reader {
         ConfigError::Parse(format!("{message}{}", self.line_and_file_info()))
     }
 
-    /// KataGo 1.18.1 `ConfigParser::processIncludedFile`.
-    fn process_included_file(&mut self, fname: &str) -> Result<(), ConfigError> {
-        if fname == self.root_file_name || self.included_files.iter().any(|f| f == fname) {
-            return Err(self.parse_error(&format!(
-                "Circular or multiple inclusion of the same file: '{fname}'"
-            )));
+    /// Reads the file at `path`, called `name` in messages, then goes back to the file that
+    /// includes it, if any. KataGo 1.19.0 `ConfigParser::processIncludedFile`.
+    fn read_file(&mut self, name: &str, path: &str) -> Result<(), ConfigError> {
+        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
+        if self.open_files.contains(&canonical) {
+            return Err(self.parse_error(&format!("Circular inclusion of config file '{name}'")));
         }
-        self.included_files.push(fname.to_owned());
-        self.cur_filename = fname.to_owned();
-
-        let fpath = self.base_dirs.concat() + fname;
-        let base_dir = extract_base_dir(fname);
-        if let Some(base_dir) = base_dir {
-            if base_dir.starts_with(['/', '\\']) {
-                return Err(ConfigError::Parse(
-                    "Absolute paths in the included files are not supported yet".to_owned(),
-                ));
-            }
-            self.base_dirs.push(base_dir.to_owned());
-        }
-        let text = read_file(&fpath)?;
-        self.read_content(&text)?;
-        if base_dir.is_some() {
-            self.base_dirs.pop();
-        }
+        self.open_files.push(canonical);
+        let base_dir = extract_base_dir(path).unwrap_or_default().to_owned();
+        let outer_dir = std::mem::replace(&mut self.base_dir, base_dir);
+        let outer_name = std::mem::replace(&mut self.cur_filename, name.to_owned());
+        self.read_content(&read_file(path)?)?;
+        self.cur_filename = outer_name;
+        self.base_dir = outer_dir;
+        self.open_files.pop();
         Ok(())
     }
 
-    /// KataGo 1.18.1 `ConfigParser::readStreamContent`.
+    /// Reads an included file, whose path is relative to the file that includes it or absolute.
+    fn include(&mut self, name: &str) -> Result<(), ConfigError> {
+        let path = if is_absolute_path(name) {
+            name.to_owned()
+        } else {
+            format!("{}{name}", self.base_dir)
+        };
+        self.read_file(name, &path)
+    }
+
+    /// KataGo 1.19.0 `ConfigParser::readStreamContent`.
     fn read_content(&mut self, text: &str) -> Result<(), ConfigError> {
         self.cur_line_num = 0;
         let mut cur_file_keys = BTreeSet::new();
@@ -594,7 +663,7 @@ impl Reader {
             if line.starts_with('@') {
                 let line_num = self.cur_line_num;
                 let fname = self.parse_directive(line)?;
-                self.process_included_file(&fname)?;
+                self.include(&fname)?;
                 self.cur_line_num = line_num;
                 continue;
             }
@@ -604,7 +673,7 @@ impl Reader {
             if cur_file_keys.contains(&key) {
                 // KataGo's default for the analysis command: keysOverride = false.
                 return Err(ConfigError::Parse(format!(
-                    "Key '{key}' + was specified multiple times in {}, you probably didn't mean to do this, please delete one of them",
+                    "Key '{key}' was specified multiple times in {}, you probably didn't mean to do this, please delete one of them",
                     self.cur_filename
                 )));
             }
@@ -643,7 +712,7 @@ impl Reader {
 
     /// Parses one trimmed line that is not a directive. Returns `None` for a comment.
     ///
-    /// KataGo 1.18.1 `ConfigParser::parseKeyValue`.
+    /// KataGo 1.19.0 `ConfigParser::parseKeyValue`.
     fn parse_key_value(&self, line: &str) -> Result<Option<(String, String)>, ConfigError> {
         let bad = || self.parse_error("Could not parse key value pair");
         let bytes = line.as_bytes();
@@ -688,7 +757,7 @@ impl Reader {
         }
 
         let (value, quoted) = if i < bytes.len() && bytes[i] == b'"' {
-            let (value, end) = parse_quoted(&bytes[i + 1..]).ok_or_else(bad)?;
+            let (value, end) = parse_quoted(&line[i + 1..]).ok_or_else(bad)?;
             let remainder = trim(&line[i + 1 + end..]);
             if !remainder.is_empty() && !remainder.starts_with('#') {
                 return Err(bad());
@@ -711,23 +780,22 @@ impl Reader {
     }
 }
 
-/// Parses the inside of a double-quoted value, where a backslash takes the next byte as is.
-/// Returns the value and the index just past the closing quote, or `None` when there is no
-/// closing quote or a backslash ends the line.
-fn parse_quoted(bytes: &[u8]) -> Option<(String, usize)> {
-    let mut value = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\\' => {
-                value.push(*bytes.get(i + 1)?);
-                i += 2;
+/// Parses the inside of a double-quoted value, where `\"` and `\\` stand for a double quote and
+/// a backslash and any other backslash for itself, as in `C:\dir`. Returns the value and the
+/// index just past the closing quote, or `None` when there is no closing quote.
+///
+/// KataGo 1.19.0 `cpp/core/config_parser.cpp` `readDoubleQuotedValue`.
+fn parse_quoted(text: &str) -> Option<(String, usize)> {
+    let mut value = String::new();
+    let mut chars = text.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '"' => return Some((value, i + 1)),
+            '\\' => {
+                let escaped = chars.next_if(|&(_, next)| matches!(next, '"' | '\\'));
+                value.push(escaped.map_or(c, |(_, next)| next));
             }
-            b'"' => return Some((String::from_utf8_lossy(&value).into_owned(), i + 1)),
-            c => {
-                value.push(c);
-                i += 1;
-            }
+            _ => value.push(c),
         }
     }
     None
@@ -797,7 +865,7 @@ mod tests {
         }
         let err = Config::parse_str("a = 1\na = 2").unwrap_err().to_string();
         assert!(
-            err.starts_with("Key 'a' + was specified multiple times in "),
+            err.starts_with("Key 'a' was specified multiple times in "),
             "{err}"
         );
     }
@@ -822,6 +890,53 @@ mod tests {
 
         let err = config.apply_override_arg("a=1,b").unwrap_err().to_string();
         assert_eq!(err, "Could not parse kv pair, could not find '=' in:b");
+    }
+
+    #[test]
+    fn only_a_value_given_excludes_other_keys() {
+        let mut config = Config::parse_str("koRule = SIMPLE\nnumSearchThreads = 2").unwrap();
+        config.apply_override_arg("rules=").unwrap();
+        assert!(config.contains("koRule"), "an empty value excludes nothing");
+        config
+            .apply_override_arg("numSearchThreadsPerAnalysisThread=8")
+            .unwrap();
+        assert!(!config.contains("numSearchThreads"));
+        config
+            .apply_alias("numSearchThreadsPerAnalysisThread", "numSearchThreads")
+            .unwrap();
+        assert_eq!(config.get("numSearchThreads"), Some("8"));
+
+        let mut config = Config::parse_str("whiteBonusPerHandicapStone = 1").unwrap();
+        config.apply_override_arg("whiteHandicapBonus=N").unwrap();
+        assert_eq!(config.key_values, kv(&[("whiteHandicapBonus", "N")]));
+    }
+
+    #[test]
+    fn backslashes_escape_only_quotes_and_backslashes() {
+        let expected = kv(&[("a", "C:\\dir\\new \"x\", y"), ("b", "1")]);
+        let a = r#"a = "C:\dir\\new \"x\", y""#;
+        assert_eq!(parse(&format!("{a} # comment\nb = 1")), expected);
+        assert_eq!(
+            parse_comma_separated(&format!(" {a} ,, b=1, ")).unwrap(),
+            expected
+        );
+        // Without a quote at its start, a value is taken as it is.
+        assert_eq!(
+            parse_comma_separated(r#"a=C:\\x "y", b="", c=é"#).unwrap(),
+            kv(&[("a", r#"C:\\x "y""#), ("b", ""), ("c", "é")])
+        );
+        for (text, error) in [
+            (r#"a=1, b="x"#, r#"missing closing double quote in: b="x"#),
+            (
+                r#"a= "x" y, b=1"#,
+                r#"unexpected characters after closing double quote in:"x" y, b=1"#,
+            ),
+        ] {
+            assert_eq!(
+                parse_comma_separated(text).unwrap_err().to_string(),
+                format!("Could not parse kv pair, {error}")
+            );
+        }
     }
 
     #[test]
@@ -868,6 +983,110 @@ mod tests {
         assert_eq!(config.key_values, kv(&[("a", "2"), ("b", "3")]));
     }
 
+    /// A new folder of config files, given as name and text.
+    fn config_dir(test: &str, files: &[(&str, &str)]) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("kosumi-config-{test}-{}", std::process::id()));
+        for (name, text) in files {
+            let path = dir.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn includes_may_nest_repeat_and_be_absolute() {
+        let dir = config_dir(
+            "nest",
+            &[
+                ("sub/deep/c.cfg", "c = 3\n@include ../d.cfg\n"),
+                ("sub/d.cfg", "d = 4\n"),
+                ("sub/b.cfg", "@include deep/c.cfg\n@include d.cfg\nb = 2\n"),
+            ],
+        );
+        let absolute = dir.join("sub/d.cfg");
+        let main = dir.join("main.cfg");
+        let text = format!("@include sub/b.cfg\n@include {}\n", absolute.display());
+        std::fs::write(&main, &text).unwrap();
+        let expected = kv(&[("b", "2"), ("c", "3"), ("d", "4")]);
+        assert_eq!(Config::from_file(&main).unwrap().key_values, expected);
+
+        // An error after an include is in the including file.
+        std::fs::write(&main, text + "bad\n").unwrap();
+        let error = Config::from_file(&main).unwrap_err().to_string();
+        assert_eq!(
+            error,
+            format!(
+                "Could not parse key value pair, line 3 in '{}'",
+                main.display()
+            )
+        );
+    }
+
+    #[test]
+    fn a_circular_include_is_an_error() {
+        let dir = config_dir(
+            "circular",
+            &[
+                ("a.cfg", "x = 1\n@include sub/b.cfg\n"),
+                ("sub/b.cfg", "@include ../a.cfg\n"),
+            ],
+        );
+        let error = Config::from_file(dir.join("a.cfg")).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Circular inclusion of config file '../a.cfg', line 1 in 'sub/b.cfg'"
+        );
+    }
+
+    #[test]
+    fn a_second_file_replaces_keys_and_those_they_exclude() {
+        let dir = config_dir(
+            "second",
+            &[
+                ("a.cfg", "koRule = SIMPLE\nnumSearchThreads = 2\nx = 1\n"),
+                ("b.cfg", "rules = chinese\nx = 2\n"),
+            ],
+        );
+        let mut config = Config::from_file(dir.join("a.cfg")).unwrap();
+        config.override_from_file(dir.join("b.cfg")).unwrap();
+        assert_eq!(
+            config.key_values,
+            kv(&[("numSearchThreads", "2"), ("rules", "chinese"), ("x", "2")])
+        );
+    }
+
+    #[test]
+    fn errors_say_where_the_values_are_from() {
+        let error = |config: &Config| config.get_bool("a").unwrap_err().to_string();
+        let mut config = Config::parse_str("").unwrap();
+        assert_eq!(error(&config), "Could not find key 'a'");
+        for _ in 0..2 {
+            config.apply_override_arg("a=x").unwrap();
+            assert_eq!(
+                error(&config),
+                "Could not parse 'x' as bool for key 'a' in command-line and query overrides"
+            );
+        }
+        config.file_name = "f.cfg".to_owned();
+        assert_eq!(
+            error(&config),
+            "Could not parse 'x' as bool for key 'a' in config file f.cfg and/or command-line and query overrides"
+        );
+    }
+
+    #[test]
+    fn enabled_values_ignore_case() {
+        let config = Config::parse_str("a = Auto\nb = TRUE\nc = No\nd = X").unwrap();
+        assert_eq!(config.get_enabled("a").unwrap(), None);
+        assert_eq!(config.get_enabled("b").unwrap(), Some(true));
+        assert_eq!(config.get_enabled("c").unwrap(), Some(false));
+        assert_eq!(
+            config.get_enabled("d").unwrap_err().to_string(),
+            "Could not parse 'x' as bool or auto for key 'd'"
+        );
+    }
+
     #[test]
     fn numbers_parse_as_cpp_streams() {
         for (text, value) in [
@@ -912,10 +1131,7 @@ mod tests {
         let config = Config::parse_str("a = 2.5\nb = x\n").unwrap();
         assert_eq!(config.get_double("a", 0.0, 3.0).unwrap(), 2.5);
         let e = config.get_double("a", 0.0, 1.0).unwrap_err().to_string();
-        assert!(
-            e.starts_with("Key 'a' must be in the range 0 to 1 in config file"),
-            "{e}"
-        );
+        assert!(e.starts_with("Key 'a' must be in the range 0 to 1"), "{e}");
         let e = config.get_float("b", 0.01, 5.0).unwrap_err().to_string();
         assert!(
             e.starts_with("Could not parse 'x' as float for key 'b'"),

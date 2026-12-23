@@ -1,4 +1,4 @@
-//! The tuned parameters of KataGo's OpenCL kernels, and their file. KataGo 1.18.1
+//! The tuned parameters of KataGo's OpenCL kernels, and their file. KataGo 1.19.0
 //! `cpp/neuralnet/opencltuner.h` and the first part of `opencltuner.cpp`: each kernel's
 //! parameters, their `desc` (the file's line), `compileOptions` (the `-D` defines),
 //! `fillFromDesc` and `isValid`, and `OpenCLTuneParams::save` and `load`.

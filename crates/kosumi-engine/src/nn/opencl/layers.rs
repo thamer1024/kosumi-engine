@@ -1,4 +1,4 @@
-//! The net's layers on OpenCL, KataGo 1.18.1 `cpp/neuralnet/openclbackend.cpp` from
+//! The net's layers on OpenCL, KataGo 1.19.0 `cpp/neuralnet/openclbackend.cpp` from
 //! `ScratchBuffers` to `Buffers`; the transformer layers and the RMS norms are in
 //! [`transformer`].
 
@@ -24,6 +24,7 @@ use crate::nn::desc::{
     NestedBottleneckResidualBlockDesc, PolicyHeadDesc, ResidualBlockDesc, SgfMetadataEncoderDesc,
     TrunkDesc, TrunkTip, ValueHeadDesc,
 };
+use crate::nn::tensor_limits;
 
 type Result<T> = std::result::Result<T, BackendError>;
 
@@ -42,7 +43,7 @@ fn check_buffer_size(batch_size: i32, nn_x_len: i32, nn_y_len: i32, channels: i3
 /// KataGo `checkedTotalElts`: the element-wise kernels index with 32-bit ints.
 fn checked_total_elts(a: i32, b: i32, c: i32, what: &str) -> Result<i32> {
     let total = i64::from(a) * i64::from(b) * i64::from(c);
-    if total >= 2_147_483_647 {
+    if total > tensor_limits::MAX_ELEMENTS_INT32_INDEXED {
         return Err(BackendError(format!(
             "{what}: total element count {total} exceeds the 32-bit index limit used by this kernel"
         )));
@@ -70,11 +71,12 @@ fn create_read_write_buffer(
     num_elts: usize,
     use_fp16: bool,
 ) -> Result<Mem> {
-    if use_fp16 {
-        helpers::create_read_write_buffer_half_uninit(h.cl_context, num_elts)
+    let elt_bytes = if use_fp16 {
+        size_of::<f16>()
     } else {
-        helpers::create_read_write_buffer_float(h.cl_context, num_elts)
-    }
+        size_of::<f32>()
+    };
+    helpers::create_zeroed_buffer(h.cl_context, h.command_queue, num_elts * elt_bytes)
 }
 
 /// KataGo `addChannelBiases`.
@@ -179,6 +181,8 @@ pub(crate) struct ScratchBuffers {
     batch_xy_bytes: usize,
     batch_bytes: usize,
     cl_context: super::ffi::ClContext,
+    /// The handle's, on which every use of the buffers is queued after they are filled.
+    command_queue: super::ffi::ClCommandQueue,
     buffers: RefCell<HashMap<usize, Vec<Mem>>>,
 }
 
@@ -202,6 +206,7 @@ impl ScratchBuffers {
             batch_xy_bytes: batch * padded * elt,
             batch_bytes: batch * elt,
             cl_context: h.cl_context,
+            command_queue: h.command_queue,
             buffers: RefCell::new(HashMap::new()),
         }
     }
@@ -229,7 +234,7 @@ impl ScratchBuffers {
         let reused = self.buffers.borrow_mut().get_mut(&size).and_then(Vec::pop);
         let buf = match reused {
             Some(b) => b,
-            None => helpers::create_read_write_buffer_bytes(self.cl_context, size)?,
+            None => helpers::create_zeroed_buffer(self.cl_context, self.command_queue, size)?,
         };
         Ok(SizedBuf {
             size,
@@ -1497,24 +1502,28 @@ impl Trunk {
         let padded = h.padded_nn_xy_len;
         self.initial_conv
             .apply(h, batch_size, input, b.trunk, b.ws.0, b.ws.1)?;
-        // Feed the matmul into trunkScratch, which will certainly be a big enough buffer
+        // The matmul's and the metadata encoder's outputs are FP32 for each batch element and
+        // channel, so they get their own buffer. In trunk_scratch they would leave FP32 bit patterns
+        // in its spatial padding, which no later kernel overwrites, and the residual adds would
+        // carry them into the trunk as any FP16 values, also infinities and NaNs (KataGo 1.19.0).
+        let channel_biases = scratch.take(scratch.get_buf_size_float(self.trunk_num_channels))?;
         self.initial_mat_mul
-            .apply(h, batch_size, input_global, trunk_scratch.buf())?;
+            .apply(h, batch_size, input_global, channel_biases.buf())?;
         // Then accumulate it into trunk, broadcasting during the process
         add_channel_biases(
             h,
             b.trunk,
-            trunk_scratch.buf(),
+            channel_biases.buf(),
             batch_size * self.trunk_num_channels,
             padded,
         )?;
         if let Some(encoder) = &self.sgf_metadata_encoder {
             assert!(!input_meta.is_null());
-            encoder.apply(h, scratch, batch_size, input_meta, trunk_scratch.buf())?;
+            encoder.apply(h, scratch, batch_size, input_meta, channel_biases.buf())?;
             add_channel_biases(
                 h,
                 b.trunk,
-                trunk_scratch.buf(),
+                channel_biases.buf(),
                 batch_size * self.trunk_num_channels,
                 padded,
             )?;
@@ -1748,6 +1757,23 @@ impl ValueHead {
     }
 }
 
+/// `None` when `max_batch_size` fits, else the largest batch size below it that does, or 0.
+fn largest_batch_size_below(max_batch_size: usize, fits: impl Fn(usize) -> bool) -> Option<usize> {
+    if fits(max_batch_size) {
+        return None;
+    }
+    let (mut lo, mut hi) = (0, max_batch_size);
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2;
+        if fits(mid) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    Some(lo)
+}
+
 /// KataGo `Model`.
 pub(crate) struct Model {
     model_version: i32,
@@ -1782,6 +1808,19 @@ impl Model {
         ] {
             check_buffer_size(max_batch_size, h.nn_x_len, h.nn_y_len, c)?;
         }
+        // Most kernels index a tensor of batch * padded board positions * channels with 32-bit ints.
+        let max_channels =
+            tensor_limits::max_channels_per_position(desc, tensor_limits::Projections::Separate);
+        let padded = h.padded_nn_xy_len;
+        tensor_limits::check_max_batch_size_fits(
+            "OpenCL",
+            &format!(
+                "its widest activation tensor, with {max_channels} channels over {padded} padded board positions,"
+            ),
+            max_batch_size as usize,
+            i64::from(padded) * i64::from(max_channels),
+            tensor_limits::MAX_ELEMENTS_INT32_INDEXED,
+        )?;
         let use_fp16 = h.using_fp16_storage;
         Ok(Self {
             model_version: desc.model_version,
@@ -1799,8 +1838,27 @@ impl Model {
         })
     }
 
-    fn required_conv_workspace_elts(&self, h: &ComputeHandleInternal) -> ConvWorkspaceEltsNeeded {
-        let max = self.max_batch_size as usize;
+    /// KataGo 1.19.0 `checkConvWorkspaceFits`: the Winograd kernels index their workspaces with
+    /// 32-bit ints, and the workspaces' size depends on the tuned tile size and padding.
+    fn check_conv_workspace_fits(&self, h: &ComputeHandleInternal) -> Result<()> {
+        let max_elts = tensor_limits::MAX_ELEMENTS_INT32_INDEXED;
+        let max_batch_size = self.max_batch_size as usize;
+        let Some(largest) = largest_batch_size_below(max_batch_size, |batch_size| {
+            let elts = self.required_conv_workspace_elts(h, batch_size);
+            elts.size1.max(elts.size2) as u64 <= max_elts.unsigned_abs()
+        }) else {
+            return Ok(());
+        };
+        Err(BackendError(format!(
+            "OpenCL backend: nnMaxBatchSize is {max_batch_size}, but at most {largest} is supported for this neural net at this board size (its convolution workspace would exceed {max_elts} elements). Lower nnMaxBatchSize."
+        )))
+    }
+
+    fn required_conv_workspace_elts(
+        &self,
+        h: &ComputeHandleInternal,
+        max: usize,
+    ) -> ConvWorkspaceEltsNeeded {
         let m = ConvWorkspaceEltsNeeded::get_max;
         m(
             m(
@@ -1912,7 +1970,8 @@ impl Buffers {
             "unexpected policy channels {p2} for model version {}",
             m.model_version
         );
-        let ws = m.required_conv_workspace_elts(h);
+        m.check_conv_workspace_fits(h)?;
+        let ws = m.required_conv_workspace_elts(h, batch_elts);
         let rw = |n: usize, fp16: bool| create_read_write_buffer(h, n, fp16);
         Ok(Self {
             input: rw(m.num_input_channels as usize * batch_xy_elts, use_fp16)?,
@@ -1948,6 +2007,21 @@ impl Buffers {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_largest_batch_size_is_found() {
+        assert_eq!(largest_batch_size_below(64, |b| b <= 64), None);
+        assert_eq!(largest_batch_size_below(64, |b| b <= 37), Some(37));
+        assert_eq!(largest_batch_size_below(64, |b| b <= 63), Some(63));
+        assert_eq!(largest_batch_size_below(64, |_| false), Some(0));
+    }
+
+    #[test]
+    fn totals_stay_below_the_32_bit_index_limit() {
+        assert!(checked_total_elts(1, 2_130_706_432, 1, "kernel").is_ok());
+        assert!(checked_total_elts(1, 2_130_706_433, 1, "kernel").is_err());
+        assert!(checked_total_elts(i32::MAX, i32::MAX, 1, "kernel").is_err());
+    }
 
     #[test]
     fn winograd_row_transforms_match_katago() {

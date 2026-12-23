@@ -1,4 +1,4 @@
-//! The OpenCL backend, translated from KataGo 1.18.1 `cpp/neuralnet/openclbackend.cpp`,
+//! The OpenCL backend, translated from KataGo 1.19.0 `cpp/neuralnet/openclbackend.cpp`,
 //! `openclhelpers.cpp`, `opencltuner.cpp` and `openclkernels.cpp`, with KataGo's kernels as they
 //! are. Differences from KataGo are in DIFFERENCES.md: the evaluator hands this backend
 //! NHWC inputs and takes NHWC outputs, so the inputs and outputs are transposed on the CPU
@@ -16,28 +16,33 @@ pub(crate) mod tune_params;
 mod tuner;
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 
 use half::f16;
 
 use self::ffi::{ClCommandQueue, ClContext, ClDeviceId};
 use self::helpers::{
-    DeviceInfo, DevicesContext, Kernel, Program, check_err, compile_program,
+    CommandQueue, DeviceInfo, DevicesContext, Kernel, Program, check_err, compile_program,
     round_up_to_multiple_int,
 };
 use self::kernels as k;
 use self::layers::{Buffers, Model, ScratchBuffers};
 use self::tune_params::{HGemmWmmaNchwParams, OpenCLTuneParams, TUNER_VERSION};
-use super::backend::{Backend, BackendError, BatchPolicy, NetInput, NetOutput};
+use super::backend::{
+    self, BackendError, BatchPolicy, ContextParams, HandleParams, LoadedModel, LogSink,
+    ModelHeader, NetInput, NetOutput,
+};
 use super::desc::{Block, ModelDesc, ModelError};
 use super::inputs::MAX_BOARD_LEN;
+use super::tensor_limits::for_each_block_conv;
+use crate::messages::LineWriter;
 
 /// KataGo's `enabled_t` for `useFP16`: `None` is `auto`.
 pub(crate) type Enabled = Option<bool>;
 
 /// The settings of KataGo's OpenCL backend, from the config: `openclUseFP16`/`useFP16`,
 /// `homeDataDir`, `openclTunerFile`, `openclReTunePerBoardSize` and `openclDeviceToUse`
-/// (KataGo 1.18.1 `cpp/program/setup.cpp` and `openclbackend.cpp` `createComputeContext`).
+/// (KataGo 1.19.0 `cpp/program/setup.cpp` and `openclbackend.cpp` `createComputeContext`).
 #[derive(Debug, Clone)]
 pub(crate) struct OpenClSettings {
     /// `useFP16`: `None` for `auto`.
@@ -106,30 +111,6 @@ pub(crate) struct ModelInfoForTuning {
     pub transformer_ffn_channels: i32,
 }
 
-/// Calls `f` on each convolution of the blocks, KataGo `iterConvLayers`.
-fn iter_block_convs(blocks: &[Block], f: &mut dyn FnMut(&super::desc::ConvLayerDesc)) {
-    for block in blocks {
-        match block {
-            Block::Ordinary(b) => {
-                f(&b.regular_conv);
-                f(&b.final_conv);
-            }
-            Block::GlobalPooling(b) => {
-                f(&b.regular_conv);
-                f(&b.gpool_conv);
-                f(&b.final_conv);
-            }
-            Block::NestedBottleneck(b) => {
-                f(&b.pre_conv);
-                iter_block_convs(&b.blocks, f);
-                f(&b.post_conv);
-            }
-            // No conv layers in transformer blocks
-            Block::TransformerAttention(_) | Block::TransformerFfn(_) => {}
-        }
-    }
-}
-
 /// KataGo `findTransformerInfo`.
 fn find_transformer_info(blocks: &[Block], info: &mut ModelInfoForTuning) {
     for block in blocks {
@@ -159,7 +140,7 @@ impl ModelInfoForTuning {
             };
             // KataGo `ModelDesc::iterConvLayers`: the trunk, then the heads.
             f(&desc.trunk.initial_conv);
-            iter_block_convs(&desc.trunk.blocks, &mut f);
+            for_each_block_conv(&desc.trunk.blocks, &mut f);
             f(&desc.policy_head.p1_conv);
             f(&desc.policy_head.g1_conv);
             f(&desc.policy_head.p2_conv);
@@ -215,15 +196,18 @@ pub(crate) fn default_file_name(
 }
 
 /// KataGo `loadFromTunerFile`.
-fn load_from_tuner_file(file: &Path) -> Result<OpenCLTuneParams, String> {
+fn load_from_tuner_file(file: &Path, log: &LogSink) -> Result<OpenCLTuneParams, String> {
     let loaded = OpenCLTuneParams::load(file)?;
     if !loaded.is_valid() {
         return Err(format!(
-            "Loaded parmameters in {} were not valid!",
+            "Loaded parameters in {} were not valid!",
             file.display()
         ));
     }
-    crate::messages::note(format!("Loaded tuning parameters from: {}", file.display()));
+    log(&format!(
+        "Loaded tuning parameters from: {}",
+        file.display()
+    ));
     Ok(loaded)
 }
 
@@ -236,9 +220,10 @@ fn load_or_auto_tune(
     mut nn_x_len: i32,
     mut nn_y_len: i32,
     info: &ModelInfoForTuning,
+    log: &LogSink,
 ) -> Result<OpenCLTuneParams, BackendError> {
     if let Some(file) = &settings.tuner_file {
-        return load_from_tuner_file(file).map_err(BackendError);
+        return load_from_tuner_file(file, log).map_err(BackendError);
     }
     let dir = default_directory(&settings.home_data_dir);
     // KataGo's defaultDirectory(true, ...) makes the directory.
@@ -250,7 +235,7 @@ fn load_or_auto_tune(
     })?;
     let mut file = dir.join(default_file_name(gpu_name, nn_x_len, nn_y_len, info));
     // Try loading the config for the proper size
-    if let Ok(p) = load_from_tuner_file(&file) {
+    if let Ok(p) = load_from_tuner_file(&file, log) {
         return Ok(p);
     }
     // If not re-tuning per board size, then check if the tune config for the full size is there
@@ -259,22 +244,20 @@ fn load_or_auto_tune(
         nn_x_len = MAX_BOARD_LEN as i32;
         nn_y_len = MAX_BOARD_LEN as i32;
         file = dir.join(default_file_name(gpu_name, nn_x_len, nn_y_len, info));
-        if let Ok(p) = load_from_tuner_file(&file) {
+        if let Ok(p) = load_from_tuner_file(&file, log) {
             return Ok(p);
         }
     }
 
     // No configs found at all, so now autotune
-    crate::messages::note(format!(
+    log(&format!(
         "No existing tuning parameters found or parseable or valid at: {}",
         file.display()
     ));
-    crate::messages::note("Performing autotuning");
-    crate::messages::note(
-        "*** On some systems, this may take several minutes, please be patient ***",
-    );
+    log("Performing autotuning");
+    log("*** On some systems, this may take several minutes, please be patient ***");
 
-    let all_device_infos = DeviceInfo::get_all_device_infos_on_system(&mut |_| {})?;
+    let all_device_infos = DeviceInfo::get_all_device_infos_on_system(&mut |line| log(&line))?;
     let Some(device_info) = usize::try_from(gpu_idx_for_tuning)
         .ok()
         .and_then(|i| all_device_infos.get(i))
@@ -293,7 +276,7 @@ fn load_or_auto_tune(
     let devices_context = DevicesContext::new(
         &all_device_infos,
         &[gpu_idx_for_tuning],
-        &mut |line| crate::messages::note(line),
+        &mut |line| log(&line),
         enable_profiling,
     )?;
     let request = tuner::TuneRequest {
@@ -320,10 +303,11 @@ fn load_or_auto_tune(
         &all_device_infos,
         &devices_context,
         &request,
-        &mut crate::messages::LineWriter::default(),
+        &mut LineWriter::new(Arc::clone(log)),
+        log,
     )?;
     OpenCLTuneParams::save(&file, &results).map_err(BackendError)?;
-    crate::messages::note(format!("Done tuning, saved results to {}", file.display()));
+    log(&format!("Done tuning, saved results to {}", file.display()));
     Ok(results)
 }
 
@@ -622,15 +606,15 @@ impl CompiledPrograms {
 
 /// Which fp16 paths to use, from `useFP16` and what the tuning found the device can do.
 /// KataGo `ComputeContext::ComputeContext`.
-fn fp16_paths(mode: Enabled, tune: &OpenCLTuneParams) -> (bool, bool, bool, bool) {
-    match mode {
+fn fp16_paths(mode: Enabled, tune: &OpenCLTuneParams, log: &LogSink) -> (bool, bool, bool, bool) {
+    let (storage, compute, tensor_cores, tensor_cores_1x1) = match mode {
         Some(true) => {
             if !tune.can_use_fp16_storage
                 && !tune.can_use_fp16_compute
                 && !tune.can_use_fp16_tensor_cores
                 && !tune.can_use_fp16_tensor_cores_for_1x1
             {
-                crate::messages::note(
+                log(
                     "Warning: No FP16 support found at all on this device during tuning, but useFP16 is true, trying fp16 storage",
                 );
                 (true, false, false, false)
@@ -652,7 +636,35 @@ fn fp16_paths(mode: Enabled, tune: &OpenCLTuneParams) -> (bool, bool, bool, bool
             tune.should_use_fp16_tensor_cores_for_1x1,
         ),
         Some(false) => (false, false, false, false),
+    };
+    // Tensor cores for 1x1 convolutions only go with those for the batched matrix multiplies:
+    // the tuner only recommends that, and the 1x1 kernel is only compiled then.
+    (
+        storage,
+        compute,
+        tensor_cores,
+        tensor_cores && tensor_cores_1x1,
+    )
+}
+
+/// Refuses a system whose OpenCL devices are all CPUs, for [`backend::BackendKind::Auto`]. With no
+/// device or no OpenCL at all, the start that follows says so.
+pub(crate) fn check_not_only_cpus() -> Result<(), BackendError> {
+    ffi::api().map_err(BackendError)?;
+    let devices = DeviceInfo::get_all_device_infos_on_system(&mut |_| {})?;
+    let types: Vec<_> = devices.iter().map(|d| d.device_type).collect();
+    if only_cpus(&types) {
+        return Err(BackendError(format!(
+            "OpenCL: the only device is the CPU ({}), where the CPU backend is faster",
+            devices[0].name
+        )));
     }
+    Ok(())
+}
+
+/// Whether there are devices, of these types, and each is a CPU and nothing else.
+fn only_cpus(device_types: &[ffi::ClBitfield]) -> bool {
+    !device_types.is_empty() && device_types.iter().all(|&t| helpers::is_only_a_cpu(t))
 }
 
 /// KataGo `ComputeContext`, for the one device this engine uses.
@@ -670,12 +682,16 @@ impl ComputeContext {
         nn_x_len: i32,
         nn_y_len: i32,
         info: &ModelInfoForTuning,
+        log: &LogSink,
     ) -> Result<Self, BackendError> {
         ffi::api().map_err(BackendError)?;
-        let mut log = |line: String| crate::messages::note(line);
-        let all_device_infos = DeviceInfo::get_all_device_infos_on_system(&mut |_| {})?;
-        let devices_context =
-            DevicesContext::new(&all_device_infos, &[settings.gpu_idx], &mut log, false)?;
+        let all_device_infos = DeviceInfo::get_all_device_infos_on_system(&mut |line| log(&line))?;
+        let devices_context = DevicesContext::new(
+            &all_device_infos,
+            &[settings.gpu_idx],
+            &mut |line| log(&line),
+            false,
+        )?;
         let device = &devices_context.devices_to_use[0];
         let tune = load_or_auto_tune(
             settings,
@@ -684,8 +700,9 @@ impl ComputeContext {
             nn_x_len,
             nn_y_len,
             info,
+            log,
         )?;
-        let fp16 = fp16_paths(settings.fp16, &tune);
+        let fp16 = fp16_paths(settings.fp16, &tune, log);
         let compiled_programs =
             CompiledPrograms::new(device.context, &[device.info.device_id], tune, fp16)?;
         Ok(Self {
@@ -697,7 +714,7 @@ impl ComputeContext {
     }
 }
 
-/// KataGo `ComputeHandleInternal`: the device's queue and this handle's own kernels, whose
+/// KataGo `ComputeHandleInternal`: a queue of its own and this handle's own kernels, whose
 /// arguments only the thread holding the handle sets.
 pub(crate) struct ComputeHandleInternal {
     pub cl_context: ClContext,
@@ -754,12 +771,9 @@ pub(crate) struct ComputeHandleInternal {
     pub device_id: ClDeviceId,
     /// Shared transformer attention kernel set (lazily created)
     attn_kernel_set: std::cell::OnceCell<layers::TransformerAttentionKernelSet>,
+    /// Owns `command_queue`.
+    _queue: CommandQueue,
 }
-
-// SAFETY: the context and queue may be used from any thread (OpenCL 1.2 appendix A.2); the
-// kernels are used only by the thread holding the handle, which the pool hands to one thread
-// at a time.
-unsafe impl Send for ComputeHandleInternal {}
 
 impl ComputeHandleInternal {
     /// KataGo `ComputeHandleInternal::ComputeHandleInternal`.
@@ -767,9 +781,12 @@ impl ComputeHandleInternal {
         let device = &ctx.devices_context.devices_to_use[0];
         let p = &ctx.compiled_programs;
         let tune_params = p.tune_params;
+        // A queue for each handle, so that several server threads on one device do not wait for
+        // each other. Handles share no buffers or kernels, so nothing else has to be ordered.
+        let queue = CommandQueue::new(device.context, device.info.device_id)?;
         Ok(Self {
             cl_context: device.context,
-            command_queue: device.command_queue,
+            command_queue: queue.0,
             nn_x_len: ctx.nn_x_len,
             nn_y_len: ctx.nn_y_len,
             padded_nn_xy_len: tune_params.get_padded_nn_xy_len(
@@ -893,6 +910,7 @@ impl ComputeHandleInternal {
                 .transpose()?,
             device_id: device.info.device_id,
             attn_kernel_set: std::cell::OnceCell::new(),
+            _queue: queue,
             tune_params,
         })
     }
@@ -992,22 +1010,20 @@ impl InputBuffers {
 
 /// KataGo `ComputeHandle`, with its `InputBuffers`.
 struct ComputeHandle {
-    max_batch_size: usize,
     // Dropped before `handle`, whose kernels they use.
     buffers: Buffers,
     scratch: ScratchBuffers,
     model: Model,
     handle: ComputeHandleInternal,
     input_buffers: InputBuffers,
+    /// Dropped last: its programs and queue are used by all of the above.
+    context: Arc<OpenCl>,
 }
 
 impl ComputeHandle {
     /// KataGo `ComputeHandle::ComputeHandle`.
-    fn new(
-        ctx: &ComputeContext,
-        desc: &ModelDesc,
-        max_batch_size: usize,
-    ) -> Result<Self, BackendError> {
+    fn new(context: Arc<OpenCl>, max_batch_size: usize) -> Result<Self, BackendError> {
+        let (ctx, desc) = (&context.context, context.desc.as_ref());
         let handle = ComputeHandleInternal::new(ctx)?;
         let model = Model::new(&handle, desc, max_batch_size as i32)?;
         let scratch = ScratchBuffers::new(&handle, max_batch_size as i32);
@@ -1019,19 +1035,19 @@ impl ComputeHandle {
             ctx.nn_y_len as usize,
         );
         Ok(Self {
-            max_batch_size,
             buffers,
             scratch,
             model,
             handle,
             input_buffers,
+            context,
         })
     }
 
     /// KataGo `NeuralNet::getOutput`, from the inputs' copy into the host buffers to the
     /// reading of the outputs. The inputs arrive NHWC with their symmetry applied and the
     /// outputs leave NHWC, so the copies transpose to and from KataGo's NCHW.
-    fn get_output(&mut self, input: &NetInput<'_>) -> Result<NetOutput, BackendError> {
+    fn run_batch(&mut self, input: &NetInput<'_>) -> Result<NetOutput, BackendError> {
         let batch_size = input.batch;
         let h = &self.handle;
         let ib = &mut self.input_buffers;
@@ -1219,67 +1235,82 @@ fn nchw_to_nhwc(src: &[f32], dst: &mut [f32], xy: usize, c: usize) {
     }
 }
 
-/// The OpenCL backend: one compute context, and a compute handle for each server thread that
-/// runs at once.
-pub(crate) struct OpenCl {
-    // Dropped before the context, whose programs and queue they use.
-    handles: Mutex<Vec<ComputeHandle>>,
+/// A model to run on KataGo's OpenCL backend.
+pub(crate) struct OpenClModel {
+    desc: Arc<ModelDesc>,
+    settings: OpenClSettings,
+}
+
+impl OpenClModel {
+    /// `desc` with scale 8 applied to it, as KataGo's `LoadedModel` does.
+    ///
+    /// # Errors
+    ///
+    /// Scale 8 cannot be applied to the model.
+    pub(crate) fn new(mut desc: ModelDesc, settings: OpenClSettings) -> Result<Self, ModelError> {
+        desc.apply_scale8_to_reduce_activations()?;
+        Ok(Self {
+            desc: Arc::new(desc),
+            settings,
+        })
+    }
+}
+
+impl LoadedModel for OpenClModel {
+    fn desc(&self) -> &ModelDesc {
+        &self.desc
+    }
+
+    fn create_context(
+        &self,
+        params: &ContextParams,
+    ) -> Result<Arc<dyn backend::ComputeContext>, ModelError> {
+        Ok(Arc::new(OpenCl::new(self, params)?))
+    }
+}
+
+/// The opened device with KataGo's `ComputeContext`, and what each server thread's handle is
+/// made from.
+struct OpenCl {
     context: ComputeContext,
     desc: Arc<ModelDesc>,
+    header: ModelHeader,
     device_name: String,
-    max_batch_size: Mutex<usize>,
 }
 
 // SAFETY: the context's OpenCL objects may be used from any thread (OpenCL 1.2 appendix A.2);
-// the programs are only read, and the handles are behind a mutex.
+// the programs are only read.
 unsafe impl Sync for OpenCl {}
 // SAFETY: as for `Sync`.
 unsafe impl Send for OpenCl {}
 
 impl OpenCl {
-    /// Starts OpenCL on the configured device for `desc`, to which scale 8 has been applied as
-    /// KataGo's `LoadedModel` does.
+    /// Starts OpenCL on the configured device for `model`.
     ///
     /// # Errors
     ///
-    /// OpenCL or the device could not be started, the tuning parameters were not found, the
-    /// kernels did not compile, or the model has layers KataGo's OpenCL backend does not run.
-    pub(crate) fn new(
-        desc: &ModelDesc,
-        nn_x_len: usize,
-        nn_y_len: usize,
-        settings: &OpenClSettings,
-    ) -> Result<Self, ModelError> {
-        let info = ModelInfoForTuning::of_desc(desc);
-        let context = ComputeContext::new(settings, nn_x_len as i32, nn_y_len as i32, &info)?;
+    /// OpenCL or the device could not be started, the tuning parameters were not found, or the
+    /// kernels did not compile.
+    fn new(model: &OpenClModel, params: &ContextParams) -> Result<Self, ModelError> {
+        let desc = &model.desc;
+        let context = ComputeContext::new(
+            &model.settings,
+            params.nn_x_len as i32,
+            params.nn_y_len as i32,
+            &ModelInfoForTuning::of_desc(desc),
+            &params.log,
+        )?;
         let device_name = context.devices_context.devices_to_use[0].info.name.clone();
         Ok(Self {
-            handles: Mutex::new(Vec::new()),
             context,
-            desc: Arc::new(desc.clone()),
+            desc: Arc::clone(desc),
+            header: desc.as_ref().into(),
             device_name,
-            max_batch_size: Mutex::new(1),
         })
-    }
-
-    fn take_handle(&self, batch: usize) -> Result<ComputeHandle, BackendError> {
-        let wanted = (*self
-            .max_batch_size
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner))
-        .max(batch);
-        let mut handles = self.handles.lock().unwrap_or_else(PoisonError::into_inner);
-        while let Some(h) = handles.pop() {
-            if h.max_batch_size >= batch {
-                return Ok(h);
-            }
-        }
-        drop(handles);
-        ComputeHandle::new(&self.context, &self.desc, wanted)
     }
 }
 
-impl Backend for OpenCl {
+impl backend::ComputeContext for OpenCl {
     fn name(&self) -> &'static str {
         "OpenCL"
     }
@@ -1301,39 +1332,36 @@ impl Backend for OpenCl {
         BatchPolicy::Dynamic
     }
 
-    fn prepare(&self, max_batch_size: usize) -> Result<(), BackendError> {
-        *self
-            .max_batch_size
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = max_batch_size;
-        // Made now, as KataGo makes each server thread's handle when the thread starts.
-        let handle = self.take_handle(max_batch_size)?;
-        self.handles
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(handle);
-        Ok(())
+    fn model_header(&self) -> &ModelHeader {
+        &self.header
     }
 
-    fn apply(&self, input: &NetInput<'_>) -> Result<NetOutput, BackendError> {
-        if input.x_len != self.context.nn_x_len as usize
-            || input.y_len != self.context.nn_y_len as usize
-        {
+    fn create_handle(
+        self: Arc<Self>,
+        params: &HandleParams,
+    ) -> Result<Box<dyn backend::ComputeHandle>, BackendError> {
+        Ok(Box::new(ComputeHandle::new(self, params.max_batch_size)?))
+    }
+}
+
+impl backend::ComputeHandle for ComputeHandle {
+    fn is_using_fp16(&self) -> bool {
+        let h = &self.handle;
+        h.using_fp16_storage
+            || h.using_fp16_compute
+            || h.using_fp16_tensor_cores
+            || h.using_fp16_tensor_cores_for_1x1
+    }
+
+    fn get_output(&mut self, input: &NetInput<'_>) -> Result<NetOutput, BackendError> {
+        let ctx = &self.context.context;
+        if input.x_len != ctx.nn_x_len as usize || input.y_len != ctx.nn_y_len as usize {
             return Err(BackendError(format!(
                 "OpenCL backend: the net runs at {}x{}, not {}x{}",
-                self.context.nn_x_len, self.context.nn_y_len, input.x_len, input.y_len
+                ctx.nn_x_len, ctx.nn_y_len, input.x_len, input.y_len
             )));
         }
-        let mut handle = self.take_handle(input.batch)?;
-        let out = handle.get_output(input);
-        // A handle whose run failed is dropped rather than reused.
-        if out.is_ok() {
-            self.handles
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push(handle);
-        }
-        out
+        self.run_batch(input)
     }
 }
 
@@ -1352,6 +1380,40 @@ mod tests {
             default_file_name("NVIDIA GeForce RTX 4070 Ti", 19, 19, &info),
             "tune13_gpuNVIDIAGeForceRTX4070Ti_x19_y19_c128_mv15.txt"
         );
+    }
+
+    #[test]
+    fn auto_passes_over_opencl_with_only_cpus() {
+        let (cpu, gpu) = (ffi::CL_DEVICE_TYPE_CPU, ffi::CL_DEVICE_TYPE_GPU);
+        assert!(only_cpus(&[cpu]));
+        assert!(only_cpus(&[cpu, cpu]));
+        assert!(!only_cpus(&[cpu, gpu]));
+        assert!(!only_cpus(&[gpu]));
+        assert!(!only_cpus(&[]), "no device is the start's own error");
+    }
+
+    #[test]
+    fn tensor_cores_for_1x1_need_those_for_the_batched_multiply() {
+        let log: LogSink = Arc::new(|_: &str| {});
+        let mut tune = OpenCLTuneParams {
+            can_use_fp16_storage: true,
+            can_use_fp16_tensor_cores: false,
+            can_use_fp16_tensor_cores_for_1x1: true,
+            should_use_fp16_storage: true,
+            should_use_fp16_tensor_cores: false,
+            should_use_fp16_tensor_cores_for_1x1: true,
+            ..OpenCLTuneParams::default()
+        };
+        for mode in [Some(true), None] {
+            let (storage, _, tensor_cores, for_1x1) = fp16_paths(mode, &tune, &log);
+            assert_eq!((storage, tensor_cores, for_1x1), (true, false, false));
+        }
+        tune.can_use_fp16_tensor_cores = true;
+        tune.should_use_fp16_tensor_cores = true;
+        for mode in [Some(true), None] {
+            let (_, _, tensor_cores, for_1x1) = fp16_paths(mode, &tune, &log);
+            assert_eq!((tensor_cores, for_1x1), (true, true));
+        }
     }
 
     #[test]

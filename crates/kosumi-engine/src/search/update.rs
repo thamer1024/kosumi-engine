@@ -7,6 +7,7 @@ use std::sync::atomic::Ordering;
 use super::distribution_table::DistributionTable;
 use super::searcher::{NodeStats, Search, SearchThread};
 use super::searchnode::{AtomicF64, MoreNodeStats, SearchNode};
+use super::visitcap::VisitCapSnapshot;
 use crate::core::fancymath::{tdist_cdf, tdist_pdf};
 use crate::game::board::{Loc, Player};
 use crate::nn::eval::NNOutput;
@@ -223,6 +224,12 @@ impl Search<'_> {
             });
             orig_total_child_weight += weight_adjusted;
         }
+        let new_snapshot = self.visit_cap_snapshot_at_cap(
+            node,
+            stats_buf,
+            orig_total_child_weight,
+            num_visits_to_add,
+        );
         let buf = stats_buf.as_mut_slice();
         let mut current_total = orig_total_child_weight;
         let nn = node.get_nn_output().expect("node was evaluated");
@@ -285,7 +292,40 @@ impl Search<'_> {
             s.weight_sq_sum.store(sums.weight_sq, r);
             s.weight_sum.store(w, r);
             s.visits.fetch_add(num_visits_to_add, r);
+            if let Some(snapshot) = new_snapshot {
+                // The updates of a node are serialized, so it is not set yet.
+                let _ = node.visit_cap_snapshot.set(snapshot);
+            }
         });
+    }
+
+    /// The snapshot to take if adding `num_visits_to_add` visits brings a node of the capped
+    /// player to its cap, from the children's weights before noise pruning and downweighting.
+    /// Part of KataGo `Search::recomputeNodeStats`.
+    fn visit_cap_snapshot_at_cap(
+        &self,
+        node: &SearchNode,
+        buf: &[MoreNodeStats],
+        total_child_weight: f64,
+        num_visits_to_add: i64,
+    ) -> Option<VisitCapSnapshot> {
+        let visit_cap = self.visit_cap(node.next_pla)?;
+        if buf.is_empty()
+            || node.visit_cap_snapshot.get().is_some()
+            || node.stats.visits.load(Ordering::Acquire) + num_visits_to_add < visit_cap
+        {
+            return None;
+        }
+        Some(VisitCapSnapshot::new(
+            buf.iter()
+                .map(|s| {
+                    (
+                        self.pos(s.prev_move_loc),
+                        s.weight_adjusted / total_child_weight,
+                    )
+                })
+                .collect(),
+        ))
     }
 
     /// Adds the node's own evaluation to `sums`, after updating its subtree value bias entry

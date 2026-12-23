@@ -1,4 +1,4 @@
-//! Replays the random games saved by `tools/capture-history.sh` (KataGo 1.18.1's BoardHistory
+//! Replays the random games saved by `tools/capture-history.sh` (KataGo 1.19.0's BoardHistory
 //! through `tools/cpp-probe/history_random`) and compares the history state after every move.
 
 use std::io::{BufRead, BufReader};
@@ -36,6 +36,7 @@ fn describe(board: &Board, hist: &BoardHistory) -> Value {
     } else {
         -1000.0
     };
+    let start = hist.copy_to_initial();
     json!({
         "board": board.to_string_simple('|'),
         "next": pla.short_name(),
@@ -51,9 +52,9 @@ fn describe(board: &Board, hist: &BoardHistory) -> Value {
         "scored": hist.is_scored,
         "noResult": hist.is_no_result,
         "pastEnd": hist.is_past_normal_phase_end,
-        "bonus": hist.white_bonus_score,
+        "bonus": hist.scoring_state.white_bonus_score,
         "hcBonus": hist.white_handicap_bonus_score,
-        "button": hist.has_button,
+        "button": hist.scoring_state.has_button,
         "selfKomi": hist.current_self_komi(pla, 0.5),
         "passEndsPhase": hist.pass_would_end_phase(board, pla),
         "passEndsGame": hist.pass_would_end_game(board, pla),
@@ -80,6 +81,10 @@ fn describe(board: &Board, hist: &BoardHistory) -> Value {
         "endScore": copy.final_white_minus_black_score,
         "endArea": area_string(board, &end_area),
         "allPassAlive": all_pass_alive,
+        "startBonus": start.scoring_state.white_bonus_score,
+        "startHcBonus": start.white_handicap_bonus_score,
+        "startButton": start.scoring_state.has_button,
+        "startTurn": start.current_turn_number(),
     })
 }
 
@@ -116,6 +121,9 @@ fn random_histories_match_katago() {
             let obj = expected.as_object_mut().unwrap();
             if let Some(mv) = obj.remove("move") {
                 let pla = Player::parse(obj.remove("pla").unwrap().as_str().unwrap()).unwrap();
+                if obj.remove("restart").is_some() {
+                    hist.restart_with_player_to_move(&mut board, pla);
+                }
                 let loc = location::parse(mv.as_str().unwrap(), size, size).unwrap();
                 if n <= handicap {
                     assert!(hist.make_board_move_tolerant(&mut board, loc, pla, prevent_encore));

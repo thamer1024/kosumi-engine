@@ -1,4 +1,4 @@
-//! The model's size for the `katago.info.arch.` metadata. KataGo 1.18.1
+//! The model's size for the `katago.info.arch.` metadata. KataGo 1.19.0
 //! `cpp/neuralnet/desc.cpp` `getSpatialConvDepth` and `getNumParameters`.
 
 use super::super::desc::{

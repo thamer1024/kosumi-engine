@@ -9,13 +9,14 @@
 )]
 
 use std::ptr;
-use std::sync::Arc;
 use std::sync::atomic::{
     AtomicBool, AtomicI32, AtomicI64, AtomicPtr, AtomicU16, AtomicU32, AtomicU64, Ordering,
 };
+use std::sync::{Arc, OnceLock};
 
 use super::searcher::NodeStats;
 use super::subtree_value_bias::SubtreeValueBiasEntry;
+use super::visitcap::VisitCapSnapshot;
 use crate::core::hash::Hash128;
 use crate::game::board::{Loc, Player};
 use crate::nn::eval::NNOutput;
@@ -139,7 +140,8 @@ impl NodeStats {
         child_visits: i64,
         raw_child_weight_sq: f64,
     ) -> f64 {
-        raw_child_weight_sq * (edge_visits as f64 / child_visits.max(1) as f64)
+        let share = edge_visits as f64 / child_visits.max(1) as f64;
+        raw_child_weight_sq * share * share
     }
 
     /// KataGo `NodeStats::getChildWeight`.
@@ -430,6 +432,10 @@ pub(crate) struct SearchNode {
     pub stats: NodeStatsAtomic,
     pub virtual_losses: AtomicI32,
 
+    /// Set once, under the stats lock, when the node of a capped player reaches the visit cap.
+    /// KataGo `visitCapSnapshot`.
+    pub visit_cap_snapshot: OnceLock<VisitCapSnapshot>,
+
     /// Guarded by the entry's lock, as KataGo's.
     pub last_subtree_value_bias_delta_sum: std::cell::UnsafeCell<f64>,
     pub last_subtree_value_bias_weight: std::cell::UnsafeCell<f64>,
@@ -477,6 +483,7 @@ impl SearchNode {
             children2: AtomicPtr::new(ptr::null_mut()),
             stats: NodeStatsAtomic::default(),
             virtual_losses: AtomicI32::new(0),
+            visit_cap_snapshot: OnceLock::new(),
             last_subtree_value_bias_delta_sum: std::cell::UnsafeCell::new(0.0),
             last_subtree_value_bias_weight: std::cell::UnsafeCell::new(0.0),
             subtree_value_bias_table_entry: None,
@@ -524,6 +531,7 @@ impl SearchNode {
             children2: AtomicPtr::new(copy_children(&other.children2, SIZE2OVERFLOW)),
             stats: NodeStatsAtomic::copy_of(&other.stats),
             virtual_losses: AtomicI32::new(other.virtual_losses.load(a)),
+            visit_cap_snapshot: other.visit_cap_snapshot.clone(),
             last_subtree_value_bias_delta_sum: std::cell::UnsafeCell::new(0.0),
             last_subtree_value_bias_weight: std::cell::UnsafeCell::new(0.0),
             subtree_value_bias_table_entry: None,
@@ -737,6 +745,24 @@ impl Drop for SearchNode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_edge_keeps_its_childs_effective_sample_size() {
+        let stats = NodeStats {
+            visits: 8,
+            weight_sum: 8.0,
+            weight_sq_sum: 16.0,
+            ..NodeStats::default()
+        };
+        // Half of the visits: half of the weight and a quarter of the squares.
+        assert_eq!(stats.get_child_weight(4), 4.0);
+        assert_eq!(stats.get_child_weight_sq(4), 4.0);
+        let ess = |w: f64, sq: f64| w * w / sq;
+        assert_eq!(
+            ess(stats.get_child_weight(4), stats.get_child_weight_sq(4)),
+            ess(stats.weight_sum, stats.weight_sq_sum)
+        );
+    }
 
     #[test]
     fn children_grow_through_the_three_arrays() {

@@ -1,5 +1,5 @@
 //! The 8 symmetries of the board: bit 0 flips y, bit 1 flips x, bit 2 transposes.
-//! KataGo 1.18.1 `cpp/neuralnet/nninputs.cpp` `SymmetryHelpers`.
+//! KataGo 1.19.0 `cpp/neuralnet/nninputs.cpp` `SymmetryHelpers`.
 
 use crate::game::board::{Board, Loc, MAX_ARR_SIZE, Player};
 use crate::game::history::BoardHistory;
@@ -222,7 +222,7 @@ pub fn mark_duplicate_move_locs(
     } else {
         NUM_SYMMETRIES_WITHOUT_TRANSPOSE
     };
-    let second_colors = hist.second_encore_start_colors();
+    let second_colors = &hist.scoring_state.second_encore_start_colors;
     for symmetry in 1..upper {
         let is_board_sym = board.locs().all(|loc| {
             let (x, y) = (loc.x(x_size) as usize, loc.y(x_size) as usize);

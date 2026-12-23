@@ -18,7 +18,7 @@
 {"input":"koSIMPLEscoreAREAtaxNONEsui1komi7.5","rules":{"friendlyPassOk":false,"hasButton":false,"ko":"SIMPLE","komi":7.5,"scoring":"AREA","suicide":true,"tax":"NONE","whiteHandicapBonus":"0"}}
 {"input":"koPOSITIONALscoringTERRITORYsui0","rules":{"friendlyPassOk":false,"hasButton":false,"ko":"POSITIONAL","komi":6.5,"scoring":"TERRITORY","suicide":false,"tax":"SEKI","whiteHandicapBonus":"0"}}
 {"input":"koSITUATIONALscoreAREAtaxALLsui0button1whbN-1fpok1komi-3","rules":{"friendlyPassOk":true,"hasButton":true,"ko":"SITUATIONAL","komi":-3.0,"scoring":"AREA","suicide":false,"tax":"ALL","whiteHandicapBonus":"N-1"}}
-{"input":"koSPIGHTscoreAREAsui1whbNkomi0.25","rules":{"friendlyPassOk":false,"hasButton":false,"ko":"SPIGHT","komi":0.25,"scoring":"AREA","suicide":true,"tax":"NONE","whiteHandicapBonus":"N"}}
+{"error":"Komi value is not a half-integer or is too extreme in rules: koSPIGHTscoreAREAsui1whbNkomi0.25","input":"koSPIGHTscoreAREAsui1whbNkomi0.25"}
 {"input":"koSIMPLE scoreTERRITORY tax SEKI sui 0 komi 6.5","rules":{"friendlyPassOk":false,"hasButton":false,"ko":"SIMPLE","komi":6.5,"scoring":"TERRITORY","suicide":false,"tax":"SEKI","whiteHandicapBonus":"0"}}
 {"error":"Could not parse rules: kosimple","input":"kosimple"}
 {"error":"Could not parse rules: komi","input":"komi"}
@@ -35,3 +35,6 @@
 {"error":"Unknown rules option: foo","input":"{\"foo\":1}"}
 {"error":"Could not parse rules: {\"ko\":\"SIMPLE\",","input":"{\"ko\":\"SIMPLE\","}
 {"input":"{}","rules":{"friendlyPassOk":false,"hasButton":false,"ko":"POSITIONAL","komi":7.5,"scoring":"AREA","suicide":true,"tax":"NONE","whiteHandicapBonus":"0"}}
+{"input":"komi400","rules":{"friendlyPassOk":false,"hasButton":false,"ko":"POSITIONAL","komi":400.0,"scoring":"AREA","suicide":true,"tax":"NONE","whiteHandicapBonus":"0"}}
+{"input":"komi-400","rules":{"friendlyPassOk":false,"hasButton":false,"ko":"POSITIONAL","komi":-400.0,"scoring":"AREA","suicide":true,"tax":"NONE","whiteHandicapBonus":"0"}}
+{"error":"Komi value is not a half-integer or is too extreme in rules: komi400.5","input":"komi400.5"}

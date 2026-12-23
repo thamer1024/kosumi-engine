@@ -1,4 +1,4 @@
-// Written by tools/extract_cuda_kernels.py from KataGo 1.18.1 cpp/neuralnet: the device
+// Written by tools/extract_cuda_kernels.py from KataGo 1.19.0 cpp/neuralnet: the device
 // code of cudahelpers.cu, which includes cudaflashmma.cuh and cudaandrocmhelpers.inc, as
 // written there, without the host launchers (ported to Rust in nn/cuda/helpers.rs).
 // KataGo's code is under the MIT license (THIRD_PARTY_NOTICES.md). Do not edit.
@@ -28,23 +28,24 @@ static constexpr int ACTIVATION_MISH_SCALE8 = 12;
 //   - Q/K/V/output are BSHD row-major FP16: element (b, s, h, d) at offset
 //     ((b*seqLen + s)*numHeads + h)*headDim + d, with numKVHeads for K/V.
 //   - GQA: query head h uses kv head (h * numKVHeads / numHeads).
-//   - Softmax scale 1/sqrt(qHeadDim), applied to the FP32 QK^T result.
+//   - Softmax scale 1/sqrt(qHeadDim), applied to the QK^T sum after it is converted to FP32.
 //   - mask: optional [batchSize, seqLen] FP16, NULL = no mask. mask[b*s+k] == 0 excludes
 //     key position k (as if score were -inf). A query row whose own mask is 0, or whose
 //     keys are all masked, outputs zeros.
 //
 // FlashAttention-2 style: online softmax in FP32, K/V tiled through shared memory,
-// Q fragments held in registers, one warp per 16 query rows. FP32 accumulation for both
-// QK^T and PV, with P (the softmax numerator) rounded to FP16 for the PV mma, as in standard
-// FlashAttention implementations.
+// Q fragments held in registers, one warp per 16 query rows. P (the softmax numerator) is
+// rounded to FP16 for the PV mma, as in standard FlashAttention implementations. The QK^T and
+// PV mmas accumulate in FP16 (2x issue rate on consumer GeForce GPUs) or in FP32, selected per
+// launch through the kernel's F16ACC template parameter. FP16 accumulation overflows when a raw
+// QK^T sum exceeds the FP16 range, which bounds attention logits at about 65504/sqrt(head dim),
+// or when the PV sum over one tile of 64 keys, of P (at most 1) times V, exceeds it. Sums across
+// tiles are kept in FP32. python/export_model_pytorch.py checks a bound on each of these for
+// every exported net.
 //
-// FP16-accumulate variants of the QK^T and PV mmas (2x issue rate on consumer GPUs) were
-// implemented and benchmarked, then removed (see git history): accuracy was fine but the
-// whole-net effect was neutral to slightly negative everywhere except H100 at +1-4%, not
-// worth the extra code paths and config surface.
-//
-// Requires sm_80+ at runtime (mma.sync.aligned.m16n8k16 f32.f16.f16.f32). For older archs the
-// kernels compile to empty stubs, so the caller must check
+// Requires sm_75+ at runtime. sm_80+ uses mma.sync.aligned.m16n8k16 with cp.async prefetch.
+// sm_75 uses pairs of mma.sync.aligned.m16n8k8 and synchronous copies instead. For older archs
+// the kernels compile to empty stubs, so the caller must check
 // flashAttentionMmaSupportedOnCurrentDevice() before dispatching here.
 
 #pragma once
@@ -69,7 +70,46 @@ __device__ __forceinline__ void fmmaMma16816(float c[4], const uint32_t a[4], co
     "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
     : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
     : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+#elif __CUDA_ARCH__ >= 750
+  asm volatile(
+    "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+    "{%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+    : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+    : "r"(a[0]), "r"(a[1]), "r"(b[0]));
+  asm volatile(
+    "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+    "{%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+    : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+    : "r"(a[2]), "r"(a[3]), "r"(b[1]));
 #endif
+}
+
+// Same as fmmaMma16816 but with FP16 accumulation: c is two f16x2 registers holding the same
+// elements as the four floats of the f32 form. On GeForce Turing/Ampere/Ada tensor cores this
+// issues at twice the rate of the f32-accumulate form.
+__device__ __forceinline__ void fmmaMma16816F16(uint32_t c[2], const uint32_t a[4], const uint32_t b[2]) {
+#if __CUDA_ARCH__ >= 800
+  asm volatile(
+    "mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 "
+    "{%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};\n"
+    : "+r"(c[0]), "+r"(c[1])
+    : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+#elif __CUDA_ARCH__ >= 750
+  asm volatile(
+    "mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 "
+    "{%0,%1}, {%2,%3}, {%4}, {%0,%1};\n"
+    : "+r"(c[0]), "+r"(c[1])
+    : "r"(a[0]), "r"(a[1]), "r"(b[0]));
+  asm volatile(
+    "mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 "
+    "{%0,%1}, {%2,%3}, {%4}, {%0,%1};\n"
+    : "+r"(c[0]), "+r"(c[1])
+    : "r"(a[2]), "r"(a[3]), "r"(b[1]));
+#endif
+}
+
+__device__ __forceinline__ float2 fmmaUnpackHalf2(uint32_t v) {
+  return __half22float2(*reinterpret_cast<const __half2*>(&v));
 }
 
 __device__ __forceinline__ uint32_t fmmaPackHalf2(float lo, float hi) {
@@ -89,7 +129,7 @@ __device__ __forceinline__ float fmmaExp2(float x) {
 __device__ __forceinline__ void fmmaLdmatrixX4(
   uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const half* rowPtr
 ) {
-#if __CUDA_ARCH__ >= 800
+#if __CUDA_ARCH__ >= 750
   uint32_t addr = (uint32_t)__cvta_generic_to_shared(rowPtr);
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
     : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr));
@@ -98,30 +138,40 @@ __device__ __forceinline__ void fmmaLdmatrixX4(
 __device__ __forceinline__ void fmmaLdmatrixX4Trans(
   uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const half* rowPtr
 ) {
-#if __CUDA_ARCH__ >= 800
+#if __CUDA_ARCH__ >= 750
   uint32_t addr = (uint32_t)__cvta_generic_to_shared(rowPtr);
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
     : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr));
 #endif
 }
 
-// 16-byte async global->shared copy (sm_80+). With valid == false the destination is
-// zero-filled without touching global memory (src-size 0).
+// 16-byte global->shared copy, asynchronous (cp.async) on sm_80+. sm_75 has no cp.async,
+// so it uses a plain synchronous copy instead and the commit/wait calls below do nothing.
+// With valid == false the destination is zero-filled without touching global memory.
 __device__ __forceinline__ void fmmaCpAsync16(void* smemDst, const void* gmemSrc, bool valid) {
 #if __CUDA_ARCH__ >= 800
   uint32_t dst = (uint32_t)__cvta_generic_to_shared(smemDst);
   int srcSize = valid ? 16 : 0;
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(dst), "l"(gmemSrc), "r"(srcSize));
+#elif __CUDA_ARCH__ >= 750
+  uint4 val = make_uint4(0, 0, 0, 0);
+  if(valid)
+    val = *reinterpret_cast<const uint4*>(gmemSrc);
+  *reinterpret_cast<uint4*>(smemDst) = val;
 #endif
 }
 __device__ __forceinline__ void fmmaCpAsyncCommit() {
 #if __CUDA_ARCH__ >= 800
   asm volatile("cp.async.commit_group;\n");
+#elif __CUDA_ARCH__ >= 750
+  // no-op
 #endif
 }
 __device__ __forceinline__ void fmmaCpAsyncWaitAll() {
 #if __CUDA_ARCH__ >= 800
   asm volatile("cp.async.wait_group 0;\n");
+#elif __CUDA_ARCH__ >= 750
+  // no-op
 #endif
 }
 
@@ -132,14 +182,18 @@ __device__ __forceinline__ void fmmaCpAsyncWaitAll() {
 #define FMMA_NEG_BIG (-1e30f)
 
 // D = qHeadDim = vHeadDim; 32 or 64.
-template<int D>
+// F16ACC: QK^T accumulates in FP16 (its k = D is short), and PV accumulates each kv tile in FP16
+// before being added into the FP32 running output, so FP16 rounding never compounds across kv
+// tiles. Softmax statistics stay FP32. This matches the FP16-accumulate precision the FP16 path
+// already uses for its GEMMs (cublasHgemm), and doubles tensor core throughput on GeForce cards.
+template<int D, bool F16ACC>
 __global__ void __launch_bounds__(FMMA_NWARPS * 32)
 flashAttentionMmaKernel(
   const half* __restrict__ Q, const half* __restrict__ K, const half* __restrict__ V,
   const half* __restrict__ mask, half* __restrict__ out,
   int seqLen, int numHeads, int numKVHeads, float scale, int qStride, int kvStride
 ) {
-#if __CUDA_ARCH__ >= 800
+#if __CUDA_ARCH__ >= 750
   constexpr int BQ = FMMA_BLOCK_Q;
   constexpr int BKV = FMMA_BLOCK_KV;
   constexpr int NTHREADS = FMMA_NWARPS * 32;
@@ -288,20 +342,45 @@ flashAttentionMmaKernel(
     // S = Q K^T for this warp's 16 rows x BKV cols. B fragments via ldmatrix: per
     // (kt, ntp) one x4 covers score n-tiles 2*ntp and 2*ntp+1 (kv rows ntp*16..+15,
     // head-dim cols kt*16..+15).
-    #pragma unroll
-    for(int nt = 0; nt < NT_S; nt++) {
-      sFrag[nt][0] = 0.0f; sFrag[nt][1] = 0.0f; sFrag[nt][2] = 0.0f; sFrag[nt][3] = 0.0f;
-    }
-    #pragma unroll
-    for(int kt = 0; kt < KT; kt++) {
+    if constexpr(F16ACC) {
+      uint32_t sH[NT_S][2];
       #pragma unroll
-      for(int ntp = 0; ntp < NT_S / 2; ntp++) {
-        uint32_t b[4];
-        const half* rp = &kTile[(ntp * 16 + ((lane >> 4) & 1) * 8 + (lane & 7)) * ST
-                                + kt * 16 + ((lane >> 3) & 1) * 8];
-        fmmaLdmatrixX4(b[0], b[1], b[2], b[3], rp);
-        fmmaMma16816(sFrag[2 * ntp], qA[kt], b);
-        fmmaMma16816(sFrag[2 * ntp + 1], qA[kt], b + 2);
+      for(int nt = 0; nt < NT_S; nt++) { sH[nt][0] = 0u; sH[nt][1] = 0u; }
+      #pragma unroll
+      for(int kt = 0; kt < KT; kt++) {
+        #pragma unroll
+        for(int ntp = 0; ntp < NT_S / 2; ntp++) {
+          uint32_t b[4];
+          const half* rp = &kTile[(ntp * 16 + ((lane >> 4) & 1) * 8 + (lane & 7)) * ST
+                                  + kt * 16 + ((lane >> 3) & 1) * 8];
+          fmmaLdmatrixX4(b[0], b[1], b[2], b[3], rp);
+          fmmaMma16816F16(sH[2 * ntp], qA[kt], b);
+          fmmaMma16816F16(sH[2 * ntp + 1], qA[kt], b + 2);
+        }
+      }
+      #pragma unroll
+      for(int nt = 0; nt < NT_S; nt++) {
+        float2 lo = fmmaUnpackHalf2(sH[nt][0]);
+        float2 hi = fmmaUnpackHalf2(sH[nt][1]);
+        sFrag[nt][0] = lo.x; sFrag[nt][1] = lo.y; sFrag[nt][2] = hi.x; sFrag[nt][3] = hi.y;
+      }
+    }
+    else {
+      #pragma unroll
+      for(int nt = 0; nt < NT_S; nt++) {
+        sFrag[nt][0] = 0.0f; sFrag[nt][1] = 0.0f; sFrag[nt][2] = 0.0f; sFrag[nt][3] = 0.0f;
+      }
+      #pragma unroll
+      for(int kt = 0; kt < KT; kt++) {
+        #pragma unroll
+        for(int ntp = 0; ntp < NT_S / 2; ntp++) {
+          uint32_t b[4];
+          const half* rp = &kTile[(ntp * 16 + ((lane >> 4) & 1) * 8 + (lane & 7)) * ST
+                                  + kt * 16 + ((lane >> 3) & 1) * 8];
+          fmmaLdmatrixX4(b[0], b[1], b[2], b[3], rp);
+          fmmaMma16816(sFrag[2 * ntp], qA[kt], b);
+          fmmaMma16816(sFrag[2 * ntp + 1], qA[kt], b + 2);
+        }
       }
     }
 
@@ -399,21 +478,46 @@ flashAttentionMmaKernel(
 
     // O += P V. B fragments via transposed ldmatrix: per (c, nt) one x4 covers PV
     // k-tiles 2*c and 2*c+1 (kv rows c*32 + lane, output cols nt*8..+7).
-    #pragma unroll
-    for(int c = 0; c < KT_PV / 2; c++) {
+    if constexpr(F16ACC) {
+      uint32_t oH[NT_O][2];
+      #pragma unroll
+      for(int nt = 0; nt < NT_O; nt++) { oH[nt][0] = 0u; oH[nt][1] = 0u; }
+      #pragma unroll
+      for(int c = 0; c < KT_PV / 2; c++) {
+        #pragma unroll
+        for(int nt = 0; nt < NT_O; nt++) {
+          uint32_t b[4];
+          const half* rp = &vTile[(c * 32 + lane) * ST + nt * 8];
+          fmmaLdmatrixX4Trans(b[0], b[1], b[2], b[3], rp);
+          fmmaMma16816F16(oH[nt], pA[2 * c], b);
+          fmmaMma16816F16(oH[nt], pA[2 * c + 1], b + 2);
+        }
+      }
       #pragma unroll
       for(int nt = 0; nt < NT_O; nt++) {
-        uint32_t b[4];
-        const half* rp = &vTile[(c * 32 + lane) * ST + nt * 8];
-        fmmaLdmatrixX4Trans(b[0], b[1], b[2], b[3], rp);
-        fmmaMma16816(oFrag[nt], pA[2 * c], b);
-        fmmaMma16816(oFrag[nt], pA[2 * c + 1], b + 2);
+        float2 lo = fmmaUnpackHalf2(oH[nt][0]);
+        float2 hi = fmmaUnpackHalf2(oH[nt][1]);
+        oFrag[nt][0] += lo.x; oFrag[nt][1] += lo.y; oFrag[nt][2] += hi.x; oFrag[nt][3] += hi.y;
+      }
+    }
+    else {
+      #pragma unroll
+      for(int c = 0; c < KT_PV / 2; c++) {
+        #pragma unroll
+        for(int nt = 0; nt < NT_O; nt++) {
+          uint32_t b[4];
+          const half* rp = &vTile[(c * 32 + lane) * ST + nt * 8];
+          fmmaLdmatrixX4Trans(b[0], b[1], b[2], b[3], rp);
+          fmmaMma16816(oFrag[nt], pA[2 * c], b);
+          fmmaMma16816(oFrag[nt], pA[2 * c + 1], b + 2);
+        }
       }
     }
   }
 
   // Normalize and write output. Masked query rows (and rows whose keys were all masked,
-  // via rowSum == 0) write zeros, matching the scalar kernel.
+  // via rowSum == 0) write zeros, matching the scalar kernel. The zeros are stored directly rather than
+  // multiplied in, so that a nonfinite value in a masked row cannot survive as NaN.
   {
     const float inv0 = (rowSum[0] > 0.0f) ? (1.0f / rowSum[0]) : 0.0f;
     const float inv1 = (rowSum[1] > 0.0f) ? (1.0f / rowSum[1]) : 0.0f;
@@ -421,26 +525,26 @@ flashAttentionMmaKernel(
     const int r1 = r0 + 8;
     if(r0 < seqLen) {
       float qm = (mask != NULL) ? (float)mask[(size_t)n * seqLen + r0] : 1.0f;
-      float f = (qm != 0.0f) ? inv0 : 0.0f;
+      const bool live = qm != 0.0f && rowSum[0] > 0.0f;
       half* o = out + ((size_t)n * seqLen + r0) * oTotalDim + h * D;
       #pragma unroll
       for(int nt = 0; nt < NT_O; nt++) {
         int d0 = nt * 8 + q4 * 2;
-        *reinterpret_cast<uint32_t*>(o + d0) = fmmaPackHalf2(oFrag[nt][0] * f, oFrag[nt][1] * f);
+        *reinterpret_cast<uint32_t*>(o + d0) = live ? fmmaPackHalf2(oFrag[nt][0] * inv0, oFrag[nt][1] * inv0) : 0u;
       }
     }
     if(r1 < seqLen) {
       float qm = (mask != NULL) ? (float)mask[(size_t)n * seqLen + r1] : 1.0f;
-      float f = (qm != 0.0f) ? inv1 : 0.0f;
+      const bool live = qm != 0.0f && rowSum[1] > 0.0f;
       half* o = out + ((size_t)n * seqLen + r1) * oTotalDim + h * D;
       #pragma unroll
       for(int nt = 0; nt < NT_O; nt++) {
         int d0 = nt * 8 + q4 * 2;
-        *reinterpret_cast<uint32_t*>(o + d0) = fmmaPackHalf2(oFrag[nt][2] * f, oFrag[nt][3] * f);
+        *reinterpret_cast<uint32_t*>(o + d0) = live ? fmmaPackHalf2(oFrag[nt][2] * inv1, oFrag[nt][3] * inv1) : 0u;
       }
     }
   }
-#endif  // __CUDA_ARCH__ >= 800
+#endif  // __CUDA_ARCH__ >= 750
 }
 
 #undef FMMA_NEG_BIG
@@ -449,7 +553,7 @@ flashAttentionMmaKernel(
 
 namespace flashmma {
 __global__ void flashAttentionMmaSupportProbeKernel(int* out) {
-#if __CUDA_ARCH__ >= 800
+#if __CUDA_ARCH__ >= 750
   *out = 1;
 #else
   (void)out;
@@ -458,8 +562,8 @@ __global__ void flashAttentionMmaSupportProbeKernel(int* out) {
 }  // namespace flashmma
 
 // Whether the mma kernels as compiled (or JIT-compiled from PTX) for the current device contain
-// their sm_80+ bodies. A device property check is not enough: a build whose arch list predates
-// sm_80, JIT-run on a newer GPU, would launch the kernels as empty stubs and silently produce
+// their sm_75+ bodies. A device property check is not enough: a build whose arch list predates
+// sm_75, JIT-run on a newer GPU, would launch the kernels as empty stubs and silently produce
 // garbage attention output. Runs a tiny probe kernel on the calling thread's current device, so
 // callers should probe once per compute handle (per-handle probing is deliberate: it evaluates
 // the right device on machines mixing GPU architectures) rather than on any hot path.
@@ -518,9 +622,9 @@ static const int targetNumThreads = 512;
 // The custom kernels below compute flattened element indices in 32-bit int (e.g.
 // (n*cSize+c)*xySize+xy). For every board/batch/channel size KataGo actually runs this stays well
 // under INT_MAX, but an extreme size would silently overflow into out-of-bounds memory access rather
-// than fail cleanly. Guard the launchers: throw loudly if the total element count (the largest index
-// any kernel here forms) does not fit in a positive int. Takes the dimensions as int64 so the
-// product itself can't overflow during the check.
+// than fail cleanly. Guard the launchers: throw loudly if the total element count exceeds
+// TensorLimits::MAX_ELEMENTS_INT32_INDEXED, the same limit the backend checks at load. Takes the
+// dimensions as int64 so the product itself can't overflow during the check.
 
 //Mish is x * tanh(softplus(x)). Writing u = exp(x), tanh(log1p(u)) is exactly
 //(u*u + 2u) / (u*u + 2u + 2), so one exp and one divide replace exp, log1p, and tanh. The
@@ -1259,33 +1363,6 @@ void addTensorInplaceKernel(float *buf, const float* biases, int nSize)
     buf[idx] += biases[idx];
   }
 }
-
-#ifdef KATAGO_GPU_HIP
-//--------------------------------------------------------------------------------------------------------------
-// ROCm-only: batched 2D transpose between NCHW and NHWC layouts.
-//
-// cuDNN convolutions accept different layouts for the input and output tensors, so the CUDA
-// backend can feed its NCHW-laid-out input buffer directly to an NHWC-mode initial convolution.
-// MIOpen requires all tensors of a convolution to share one layout, so the ROCm backend instead
-// converts the uploaded input tensor on-device to the model's layout before the initial
-// convolution when the two differ. Only the initial convolution's input ever needs this.
-//
-// out[n][b][a] = in[n][a][b]. For NCHW->NHWC call with (a=C, b=HW), for NHWC->NCHW with (a=HW, b=C).
-// Reads are coalesced over b, in's contiguous axis. The tensor is small, being the raw input
-// planes, so the strided writes are not worth tiling for.
-
-template<typename T>
-__global__
-void batchedTranspose2DKernel(const T* in, T* out, int aSize, int bSize)
-{
-  int b = blockIdx.x * blockDim.x + threadIdx.x;
-  int a = blockIdx.y;
-  int n = blockIdx.z;
-  if(b < bSize)
-    out[((size_t)n * bSize + b) * aSize + a] = in[((size_t)n * aSize + a) * bSize + b];
-}
-
-#endif  // KATAGO_GPU_HIP
 
 //--------------------------------------------------------------------------------------------------------------
 // Whether the half-precision kernel bodies in this file were compiled with real implementations.
@@ -2035,6 +2112,178 @@ void applyCScaleBiasNHWCSiluMaskHalfKernel(const half* in, half* out, const half
 }
 
 //==============================================================================================
+// Vectorized elementwise kernels, CUDA only except where marked (ROCm has its own versions of the
+// others further down). Same per-element math as the scalar kernels they
+// replace, but each thread moves 8 halfs per memory op and RMSNorm uses one warp per position
+// with shuffle-only reductions instead of one block per position. These ops are memory/latency
+// bound, and on a mid-size GPU running two NN server threads they take a large share of SM time.
+//==============================================================================================
+// out = act((in*scale + bias) [* mask]), NHWC, cSize % 8 == 0. ACT is one of the ACTIVATION_
+// constants handled below. Each element goes through the same operations as in the scalar kernels.
+template<int ACT, bool MASK>
+__global__ void applyCScaleBiasNHWCHalfVec8Kernel(
+  const half* __restrict__ in, half* __restrict__ out, const half* __restrict__ scale, const half* __restrict__ biases,
+  const half* __restrict__ mask, int cSize, int totalVec8
+) {
+  static_assert(
+    ACT == ACTIVATION_IDENTITY || ACT == ACTIVATION_RELU || ACT == ACTIVATION_MISH ||
+    ACT == ACTIVATION_MISH_SCALE8 || ACT == ACTIVATION_SILU,
+    "applyCScaleBiasNHWCHalfVec8Kernel: unhandled activation");
+#ifdef KATAGO_GPU_SUPPORTS_FP16
+  for(int v = blockIdx.x * blockDim.x + threadIdx.x; v < totalVec8; v += gridDim.x * blockDim.x) {
+    const int e0 = v * 8;
+    const int c0 = e0 % cSize;
+    uint4 x = reinterpret_cast<const uint4*>(in)[v];
+    uint4 sc = *reinterpret_cast<const uint4*>(scale + c0);
+    uint4 bi = *reinterpret_cast<const uint4*>(biases + c0);
+    const half* xh = reinterpret_cast<const half*>(&x);
+    const half* sh = reinterpret_cast<const half*>(&sc);
+    const half* bh = reinterpret_cast<const half*>(&bi);
+    half m = MASK ? mask[e0 / cSize] : __float2half(1.0f);
+    uint4 o;
+    half* oh = reinterpret_cast<half*>(&o);
+    #pragma unroll
+    for(int j = 0; j < 8; j++) {
+      half a = __hfma(xh[j], sh[j], bh[j]);
+      if(MASK) a = __hmul(a, m);
+      if(ACT == ACTIVATION_RELU) {
+        const half halfzero = __float2half(0.0f);
+        a = __hgt(a, halfzero) ? a : halfzero;
+      }
+      else if(ACT == ACTIVATION_MISH) a = mishh(a);
+      else if(ACT == ACTIVATION_MISH_SCALE8) a = mishh_scale8(a);
+      else if(ACT == ACTIVATION_SILU) a = siluh(a);
+      oh[j] = a;
+    }
+    reinterpret_cast<uint4*>(out)[v] = o;
+  }
+#endif
+}
+
+// The two helpers below are shared with the ROCm vectorized kernel further down. HIP counts a CU
+// as a multiprocessor on CDNA, and a WGP (two CUs) on RDNA.
+// Number of streaming multiprocessors of the calling thread's current device, or 0 if unknown.
+
+// Returns whether a call that covers totalElements values should use
+// applyCScaleBiasNHWCHalfVec8Kernel. In that kernel each thread computes 8 values one after
+// another, so it uses an eighth as many threads as the scalar kernels. Mish is expensive to
+// compute. When a mish call is small, the vectorized kernel leaves much of a large GPU idle and
+// the scalar kernel is faster. In measurements on NVIDIA GPUs with 68 to 170 multiprocessors, the
+// two kernels were equally fast for mish at 4000 to 7000 values per multiprocessor, and the same
+// threshold held on a 304-CU MI300X.
+
+// RMSNorm over C channels, one warp per (n, xy) position. C must be a multiple of 128, so that
+// each of the 32 lanes takes a whole number of 4-half groups. Same math as
+// rmsNormGammaBetaNHWCHalfVecKernel: v = in*mask, rms = rsqrt(mean(v^2) + eps),
+// o = act(v*rms*gamma + beta) * mask.
+template<int C>
+__global__ void __launch_bounds__(256) rmsNormWarpNHWCHalfKernel(
+  const half* __restrict__ in, half* __restrict__ out, const half* __restrict__ gamma, const half* __restrict__ beta,
+  const half* __restrict__ mask, int totalPositions, float epsilon, int activation
+) {
+  static_assert(C > 0 && C % 128 == 0, "rmsNormWarpNHWCHalfKernel needs a channel count that is a multiple of 128");
+#ifdef KATAGO_GPU_SUPPORTS_FP16
+  constexpr int PER = C / 128;  // uint2 (4 halfs) per lane
+  const int pos = blockIdx.x * (blockDim.x / 32) + (threadIdx.x >> 5);
+  const int lane = threadIdx.x & 31;
+  if(pos >= totalPositions)
+    return;
+  const float maskVal = (mask != NULL) ? __half2float(mask[pos]) : 1.0f;
+  const uint2* row = reinterpret_cast<const uint2*>(in + (size_t)pos * C);
+  float v[PER * 4];
+  float acc = 0.0f;
+  #pragma unroll
+  for(int j = 0; j < PER; j++) {
+    uint2 u = row[j * 32 + lane];
+    float2 a = __half22float2(*reinterpret_cast<const half2*>(&u.x));
+    float2 b = __half22float2(*reinterpret_cast<const half2*>(&u.y));
+    v[4*j+0] = a.x * maskVal; v[4*j+1] = a.y * maskVal; v[4*j+2] = b.x * maskVal; v[4*j+3] = b.y * maskVal;
+    acc += v[4*j+0] * v[4*j+0] + v[4*j+1] * v[4*j+1];
+    acc += v[4*j+2] * v[4*j+2] + v[4*j+3] * v[4*j+3];
+  }
+  #pragma unroll
+  for(int off = 16; off > 0; off >>= 1)
+    acc += __shfl_xor_sync(0xffffffffu, acc, off);
+  const float rms = rsqrtf(acc / (float)C + epsilon);
+  uint2* orow = reinterpret_cast<uint2*>(out + (size_t)pos * C);
+  #pragma unroll
+  for(int j = 0; j < PER; j++) {
+    const int idx = j * 32 + lane;
+    uint2 g = reinterpret_cast<const uint2*>(gamma)[idx];
+    uint2 bb = reinterpret_cast<const uint2*>(beta)[idx];
+    float2 g01 = __half22float2(*reinterpret_cast<const half2*>(&g.x));
+    float2 g23 = __half22float2(*reinterpret_cast<const half2*>(&g.y));
+    float2 b01 = __half22float2(*reinterpret_cast<const half2*>(&bb.x));
+    float2 b23 = __half22float2(*reinterpret_cast<const half2*>(&bb.y));
+    float o[4] = {v[4*j+0] * rms * g01.x + b01.x, v[4*j+1] * rms * g01.y + b01.y,
+                  v[4*j+2] * rms * g23.x + b23.x, v[4*j+3] * rms * g23.y + b23.y};
+    #pragma unroll
+    for(int t = 0; t < 4; t++) {
+      if(activation == ACTIVATION_RELU) o[t] = fmaxf(o[t], 0.0f);
+      else if(activation == ACTIVATION_MISH) o[t] = mishf(o[t]);
+      else if(activation == ACTIVATION_SILU) o[t] = siluf(o[t]);
+      o[t] *= maskVal;
+    }
+    half2 lo = __halves2half2(__float2half(o[0]), __float2half(o[1]));
+    half2 hi = __halves2half2(__float2half(o[2]), __float2half(o[3]));
+    uint2 w;
+    w.x = *reinterpret_cast<uint32_t*>(&lo);
+    w.y = *reinterpret_cast<uint32_t*>(&hi);
+    orow[idx] = w;
+  }
+#endif
+}
+
+// Shared with ROCm.
+// Learnable 2D RoPE on Q and K, one thread per (token, kv head, group of 4 pairs). Same math as
+// applyRoPEQKLearnableRecomputeHalfKernel, with each cos/sin computed once and applied to K and
+// to every query head sharing that kv head. Requires numPairs % 4 == 0 and 16-byte aligned rows.
+__global__ void applyRoPEQKLearnableRecomputeHalfVecKernel(
+  half* qBuf, half* kBuf, const float* __restrict__ freqs,
+  int totalTokens, int seqLen, int numHeads, int numKVHeads, int qHeadDim, int qTotalDim, int kTotalDim, int numPairs, int nnXLen
+) {
+#ifdef KATAGO_GPU_SUPPORTS_FP16
+  const int groupsPerHead = numPairs / 4;
+  const int perToken = numKVHeads * groupsPerHead;
+  const int t = blockIdx.x * blockDim.x + threadIdx.x;
+  if(t >= totalTokens * perToken)
+    return;
+  const int tok = t / perToken;
+  const int r = t % perToken;
+  const int kvh = r / groupsPerHead;
+  const int p0 = (r % groupsPerHead) * 4;
+  const int xy = tok % seqLen;
+  const int x = xy % nnXLen;
+  const int y = xy / nnXLen;
+  float cs[4], sn[4];
+  #pragma unroll
+  for(int j = 0; j < 4; j++) {
+    float freqX = freqs[(kvh * numPairs + p0 + j) * 2 + 0];
+    float freqY = freqs[(kvh * numPairs + p0 + j) * 2 + 1];
+    float angle = (float)x * freqX + (float)y * freqY;
+    KATAGO_GPU_SINCOSF(angle, &sn[j], &cs[j]);
+  }
+  auto rot = [&](half* p) {
+    uint4 u = *reinterpret_cast<uint4*>(p);
+    half2* h = reinterpret_cast<half2*>(&u);
+    #pragma unroll
+    for(int j = 0; j < 4; j++) {
+      float q0 = __low2float(h[j]);
+      float q1 = __high2float(h[j]);
+      h[j] = __halves2half2(__float2half(q0 * cs[j] - q1 * sn[j]), __float2half(q0 * sn[j] + q1 * cs[j]));
+    }
+    *reinterpret_cast<uint4*>(p) = u;
+  };
+  rot(kBuf + (size_t)tok * kTotalDim + kvh * qHeadDim + 2 * p0);
+  const int qPerKV = numHeads / numKVHeads;
+  for(int i = 0; i < qPerKV; i++) {
+    int h = kvh * qPerKV + i;
+    rot(qBuf + (size_t)tok * qTotalDim + h * qHeadDim + 2 * p0);
+  }
+#endif
+}
+
+//==============================================================================================
 // Transformer support kernels
 //==============================================================================================
 
@@ -2412,7 +2661,7 @@ void applyRoPEQKLearnableRecomputeHalfKernel(
 
 //--------------------------------------------------------------------------------------------------------------
 // FlashAttention-style scaled dot product attention with online softmax (tiled).
-// Grid: (numQGroups, batchSize * numHeads), block: BLOCK_Q threads.
+// Grid: (numQGroups, numHeads, batchSize), block: BLOCK_Q threads.
 // Each thread handles Q_PER_THREAD query positions, separated by BLOCK_Q within a workgroup.
 // BLOCK_KV K/V rows are loaded into shared memory and reused across BLOCK_Q*Q_PER_THREAD queries.
 // Layout: BSHD row-major (see header). Templated on qHeadDim/vHeadDim so inner loops unroll.
@@ -2429,9 +2678,8 @@ void flashAttentionTiledImpl(
 ) {
   const int tid = threadIdx.x;
   const int qBlockStart = blockIdx.x * (BLOCK_Q * Q_PER_THREAD);
-  const int bh = blockIdx.y;
-  const int n = bh / numHeads;
-  const int h = bh % numHeads;
+  const int n = blockIdx.z;
+  const int h = blockIdx.y;
   const int kvh = h * numKVHeads / numHeads;
 
   const int qTotalDim = numHeads * qHeadDim;
@@ -2590,7 +2838,7 @@ void flashAttentionKernelHalf(
 #define FA_LAUNCH_FLOAT(QD, VD, BQ, BKV, QPT)                                   \
   do {                                                                          \
     int totalQPerBlock = (BQ) * (QPT);                                          \
-    dim3 grid((seqLen + totalQPerBlock - 1) / totalQPerBlock, batchSize * numHeads); \
+    dim3 grid((seqLen + totalQPerBlock - 1) / totalQPerBlock, numHeads, batchSize); \
     flashAttentionKernelFloat<(QD), (VD), (BQ), (BKV), (QPT)><<<grid, (BQ), 0, stream>>>( \
       Q, K, V, mask, output, seqLen, numHeads, numKVHeads, scale);              \
   } while(0)
@@ -2598,7 +2846,7 @@ void flashAttentionKernelHalf(
 #define FA_LAUNCH_HALF(QD, VD, BQ, BKV, QPT)                                    \
   do {                                                                          \
     int totalQPerBlock = (BQ) * (QPT);                                          \
-    dim3 grid((seqLen + totalQPerBlock - 1) / totalQPerBlock, batchSize * numHeads); \
+    dim3 grid((seqLen + totalQPerBlock - 1) / totalQPerBlock, numHeads, batchSize); \
     flashAttentionKernelHalf<(QD), (VD), (BQ), (BKV), (QPT)><<<grid, (BQ), 0, stream>>>(  \
       Q, K, V, mask, output, seqLen, numHeads, numKVHeads, scale);              \
   } while(0)
@@ -2814,33 +3062,20 @@ void rmsNormGammaBetaNHWCKernel(
 // the reduction unrolls and the warp-id arithmetic stays a shift. On ROCm it has to be the runtime
 // warpSize: wavefronts are 64 lanes on CDNA and either width on RDNA, and one binary can target
 // both, so there is no compile-time answer.
-#ifdef KATAGO_GPU_CUDA
 #define KATAGO_WARP_LANES 32
-#else
-#define KATAGO_WARP_LANES warpSize
-#endif
 
 // Sum one value per lane across a warp/wavefront.
 __device__ __forceinline__ float warpReduceSumFloat(float acc) {
-#ifdef KATAGO_GPU_CUDA
   #pragma unroll
   for(int off = KATAGO_WARP_LANES / 2; off > 0; off >>= 1)
     acc += __shfl_xor_sync(0xffffffffu, acc, off);
-#else
-  for(int off = KATAGO_WARP_LANES / 2; off > 0; off >>= 1)
-    acc += __shfl_xor(acc, off);
-#endif
   return acc;
 }
 
 // Thread-block sizes for the shuffle-reducing kernels below must be a whole number of warps. This
 // is the host-side multiple to round to: 64 on ROCm regardless of the actual wavefront width,
 // which is a multiple of 32 and so is warp-aligned on wave32 RDNA as well.
-#ifdef KATAGO_GPU_CUDA
 static constexpr int gpuWarpBlockMultiple = 32;
-#else
-static constexpr int gpuWarpBlockMultiple = 64;
-#endif
 
 // Vectorized half2 path: each thread loads ELTS_PER_THREAD half2 values (= 2*ELTS_PER_THREAD halfs).
 // Block size = cSize / (2 * ELTS_PER_THREAD), which the launcher only picks when it is a whole

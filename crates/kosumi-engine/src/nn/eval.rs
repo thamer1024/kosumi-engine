@@ -7,27 +7,27 @@
 use std::fmt;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, OnceLock};
 
 pub use super::backend::BackendKind;
-use super::backend::{Backend, BackendError, BatchPolicy, NetInput, NetOutput};
-use super::batcher::{Batcher, SymmetryChoice};
+use super::backend::{
+    BackendError, BatchPolicy, ComputeContext, ContextParams, LoadedModel, ModelHeader, NetInput,
+    NetOutput,
+};
+use super::batcher::{Batcher, SymmetryChoice, Warmup};
 use super::cache::NNCache;
-use super::compute::Network;
 pub use super::compute::WeightPrecision;
-use super::desc::{ModelDesc, ModelPostProcessParams};
+use super::compute::{CpuModel, LayerOptions};
+use super::desc::ModelDesc;
 use super::inputs::{
-    MiscNNInputParams, NUM_FEATURES_GLOBAL_V7, NUM_FEATURES_SPATIAL_V7, SYMMETRY_NOT_SPECIFIED,
-    fill_row_v7, nn_hash, pos_to_loc,
+    MiscNNInputParams, NUM_FEATURES_GLOBAL_V7, NUM_FEATURES_SPATIAL_V7, fill_row_v7, nn_hash,
+    pos_to_loc,
 };
 use super::sgfmetadata::SgfMetadata;
-use super::symmetry::{
-    NUM_SYMMETRIES, TensorShape, copy_inputs_with_symmetry, copy_outputs_with_symmetry,
-};
-use crate::core::rand::Rand;
+use super::symmetry::copy_outputs_with_symmetry;
 use crate::game::board::{Board, Player};
-use crate::game::history::BoardHistory;
-use crate::game::rules::{KoRule, ScoringRule};
+use crate::game::history::{BoardHistory, BoardHistoryModes};
+use crate::game::rules::{KoRule, Rules, ScoringRule};
 
 pub use super::desc::ModelError;
 
@@ -80,28 +80,23 @@ pub struct NNOutput {
     pub noised_policy_probs: Option<Vec<f32>>,
 }
 
-/// A loaded model that evaluates positions on the CPU. KataGo `NNEvaluator` with the Eigen
-/// backend.
+/// A loaded model that evaluates positions, on the server threads of its backend. KataGo
+/// `NNEvaluator`.
 pub struct NNEvaluator {
-    network: Arc<dyn Backend>,
-    /// Server threads that batch evaluations, for a backend that wants batches.
-    batcher: Option<Batcher>,
-    model_name: String,
-    model_version: i32,
-    num_policy_channels: usize,
-    num_input_meta_channels: usize,
-    post: ModelPostProcessParams,
-    prefer_pass_alive_under_suicide_rules: bool,
-    prefer_exclude_territory_adjacent_to_atari: bool,
+    context: Arc<dyn ComputeContext>,
+    /// The server threads, which [`Self::start_servers`] or the first evaluation starts.
+    batcher: OnceLock<Result<Batcher, BackendError>>,
+    /// The model as the backend runs it.
+    model: ModelHeader,
     nn_x_len: usize,
     nn_y_len: usize,
     cache: Option<NNCache>,
     /// How the symmetry of evaluations that do not give one is chosen.
     symmetry: SymmetryChoice,
-    /// Chooses that symmetry when no server threads run, as server thread 0 would.
-    direct_rand: Mutex<Rand>,
     /// KataGo `numServerThreadsEverSpawned`, which seeds each new server thread.
-    servers_ever_spawned: u64,
+    servers_ever_spawned: AtomicU64,
+    /// KataGo `warmupForTiming`.
+    warmup_for_timing: bool,
     /// The positions the net computed, for KataGo `NNEvaluator::numRowsProcessed`.
     rows: AtomicU64,
 }
@@ -109,7 +104,7 @@ pub struct NNEvaluator {
 impl fmt::Debug for NNEvaluator {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("NNEvaluator")
-            .field("model_name", &self.model_name)
+            .field("model_name", &self.model.name)
             .finish_non_exhaustive()
     }
 }
@@ -300,7 +295,7 @@ impl NNEvaluator {
                 home_data_dir: Some(home_data_dir.to_path_buf()),
                 ..super::trt::TrtSettings::new()
             };
-            return Self::new_tensorrt(&desc, nn_x_len, nn_y_len, settings);
+            return Self::new_tensorrt(desc, nn_x_len, nn_y_len, settings);
         }
         #[cfg(feature = "opencl")]
         if backend == BackendKind::OpenCl {
@@ -308,7 +303,7 @@ impl NNEvaluator {
                 home_data_dir: home_data_dir.to_path_buf(),
                 ..super::opencl::OpenClSettings::new(precision == WeightPrecision::F16)
             };
-            return Self::new_opencl(&desc, nn_x_len, nn_y_len, &settings);
+            return Self::new_opencl(desc, nn_x_len, nn_y_len, settings);
         }
         Self::new(&desc, nn_x_len, nn_y_len, backend, precision)
     }
@@ -327,7 +322,13 @@ impl NNEvaluator {
             let order = BackendKind::auto_order();
             let mut last = None;
             for kind in order {
-                match Self::new_with_winograd(desc, nn_x_len, nn_y_len, kind, precision, winograd) {
+                let attempt = kind
+                    .check_auto_device(-1)
+                    .map_err(|e| ModelError(e.0))
+                    .and_then(|()| {
+                        Self::new_with_winograd(desc, nn_x_len, nn_y_len, kind, precision, winograd)
+                    });
+                match attempt {
                     Ok(e) => return Ok(e),
                     Err(e) => last = Some(e),
                 }
@@ -340,22 +341,25 @@ impl NNEvaluator {
                 fp16: Some(precision == WeightPrecision::F16),
                 ..super::trt::TrtSettings::new()
             };
-            return Self::new_tensorrt(desc, nn_x_len, nn_y_len, settings);
+            return Self::new_tensorrt(desc.clone(), nn_x_len, nn_y_len, settings);
         }
         #[cfg(feature = "metal")]
         if backend == BackendKind::Metal {
+            // Without a config there is no `nnMaxBatchSize`, so KataGo 1.19.0 pads.
             return Self::new_metal(
                 desc,
                 nn_x_len,
                 nn_y_len,
                 precision == WeightPrecision::F16,
+                super::metal::PadBatch::Fixed,
                 None,
+                super::metal::NeuralEngineUse::default(),
             );
         }
         #[cfg(feature = "cuda")]
         if backend == BackendKind::Cuda {
             return Self::new_cuda(
-                desc,
+                desc.clone(),
                 nn_x_len,
                 nn_y_len,
                 super::cuda::CudaSettings::new(Some(precision == WeightPrecision::F16)),
@@ -364,39 +368,26 @@ impl NNEvaluator {
         #[cfg(feature = "opencl")]
         if backend == BackendKind::OpenCl {
             return Self::new_opencl(
-                desc,
+                desc.clone(),
                 nn_x_len,
                 nn_y_len,
-                &super::opencl::OpenClSettings::new(precision == WeightPrecision::F16),
+                super::opencl::OpenClSettings::new(precision == WeightPrecision::F16),
             );
         }
-        Self::with_network(desc, nn_x_len, nn_y_len, |desc| {
-            Ok(match backend {
-                BackendKind::Cpu => Arc::new(Network::with_options(
-                    desc,
-                    super::compute::LayerOptions {
-                        precision,
-                        winograd,
-                    },
-                )?),
-                BackendKind::Auto => unreachable!("handled above"),
-                #[cfg(feature = "wgpu")]
-                BackendKind::Wgpu => Arc::new(super::gpu::net::GpuNet::new(
-                    desc,
-                    Box::new(super::gpu::wgpu_dev::Gpu::new(
-                        precision == WeightPrecision::F16,
-                    )?),
-                )?),
-                #[cfg(feature = "cuda")]
-                BackendKind::Cuda => unreachable!("handled above"),
-                #[cfg(feature = "tensorrt")]
-                BackendKind::TensorRt => unreachable!("handled above"),
-                #[cfg(feature = "metal")]
-                BackendKind::Metal => unreachable!("handled above"),
-                #[cfg(feature = "opencl")]
-                BackendKind::OpenCl => unreachable!("handled above"),
-            })
-        })
+        #[cfg(feature = "wgpu")]
+        if backend == BackendKind::Wgpu {
+            let model = super::gpu::net::WgpuModel {
+                desc,
+                fp16: precision == WeightPrecision::F16,
+            };
+            return Self::with_model(&model, nn_x_len, nn_y_len);
+        }
+        debug_assert_eq!(backend, BackendKind::Cpu, "the others are handled above");
+        let options = LayerOptions {
+            precision,
+            winograd,
+        };
+        Self::with_model(&CpuModel { desc, options }, nn_x_len, nn_y_len)
     }
 
     /// An evaluator on TensorRT. As KataGo's TensorRT backend, it applies scale 8 to the model
@@ -408,18 +399,13 @@ impl NNEvaluator {
     /// As [`Self::load`], or TensorRT or the GPU could not be started.
     #[cfg(feature = "tensorrt")]
     pub(crate) fn new_tensorrt(
-        desc: &ModelDesc,
+        desc: ModelDesc,
         nn_x_len: usize,
         nn_y_len: usize,
         settings: super::trt::TrtSettings,
     ) -> Result<Self, ModelError> {
-        let mut scaled = desc.clone();
-        let scale8 = scaled.apply_scale8_to_reduce_activations()?;
-        Self::with_network(&scaled, nn_x_len, nn_y_len, |desc| {
-            Ok(Arc::new(super::trt::TensorRt::new(
-                desc, scale8, nn_x_len, nn_y_len, settings,
-            )?))
-        })
+        let model = super::trt::TrtModel::new(desc, settings)?;
+        Self::with_model(&model, nn_x_len, nn_y_len)
     }
 
     /// An evaluator on KataGo's OpenCL backend, to which scale 8 is applied as KataGo's
@@ -430,18 +416,13 @@ impl NNEvaluator {
     /// As [`Self::load`], or OpenCL could not be started.
     #[cfg(feature = "opencl")]
     pub(crate) fn new_opencl(
-        desc: &ModelDesc,
+        desc: ModelDesc,
         nn_x_len: usize,
         nn_y_len: usize,
-        settings: &super::opencl::OpenClSettings,
+        settings: super::opencl::OpenClSettings,
     ) -> Result<Self, ModelError> {
-        let mut scaled = desc.clone();
-        scaled.apply_scale8_to_reduce_activations()?;
-        Self::with_network(&scaled, nn_x_len, nn_y_len, |desc| {
-            Ok(Arc::new(super::opencl::OpenCl::new(
-                desc, nn_x_len, nn_y_len, settings,
-            )?))
-        })
+        let model = super::opencl::OpenClModel::new(desc, settings)?;
+        Self::with_model(&model, nn_x_len, nn_y_len)
     }
 
     /// An evaluator on KataGo's CUDA backend, to which scale 8 is applied as KataGo's
@@ -452,24 +433,23 @@ impl NNEvaluator {
     /// As [`Self::load`], or CUDA could not be started.
     #[cfg(feature = "cuda")]
     pub(crate) fn new_cuda(
-        desc: &ModelDesc,
+        desc: ModelDesc,
         nn_x_len: usize,
         nn_y_len: usize,
         settings: super::cuda::CudaSettings,
     ) -> Result<Self, ModelError> {
-        let mut scaled = desc.clone();
-        scaled.apply_scale8_to_reduce_activations()?;
-        Self::with_network(&scaled, nn_x_len, nn_y_len, |desc| {
-            Ok(Arc::new(super::cuda::Cuda::new(
-                desc, nn_x_len, nn_y_len, settings,
-            )?))
-        })
+        let model = super::cuda::CudaModel::new(desc, settings)?;
+        Self::with_model(&model, nn_x_len, nn_y_len)
     }
 
     /// An evaluator on Metal: Metal Fused in fp16 when `fp16`, KataGo's MPSGraph net in f32,
     /// or the faster of both (`metal::metal_backend`); where neither runs, wgpu in f32 (on Metal
     /// on Apple's systems), whose device names why (DIFFERENCES.md). The choice between both is
-    /// saved in `autoselect_path`, by default `~/.katago/metalfused/autoselect.txt`.
+    /// saved in `autoselect_path`, by default `~/.katago/metalfused/autoselect.txt`. A
+    /// convolutional net runs on the Neural Engine where `neural_engine`'s folder, or else
+    /// `KOSUMI_COREML_DIR`, holds it compiled for Core ML (`metal::coreml`), or on the devices
+    /// `neural_engine` names for each server thread. KataGo's
+    /// net runs its batches padded to the max batch size if `pad` says so.
     ///
     /// # Errors
     ///
@@ -480,20 +460,44 @@ impl NNEvaluator {
         nn_x_len: usize,
         nn_y_len: usize,
         fp16: bool,
+        pad: super::metal::PadBatch,
         autoselect_path: Option<std::path::PathBuf>,
+        neural_engine: super::metal::NeuralEngineUse,
     ) -> Result<Self, ModelError> {
-        let path = autoselect_path.unwrap_or_else(super::metal::autoselect::default_path);
-        let why = match super::metal::metal_backend(desc, nn_x_len, nn_y_len, fp16, path) {
-            Ok(net) => return Self::with_network(desc, nn_x_len, nn_y_len, |_| Ok(net)),
-            Err(why) => why,
+        let model = super::metal::MetalModel {
+            desc,
+            fp16,
+            autoselect_path: autoselect_path.unwrap_or_else(super::metal::autoselect::default_path),
+            pad,
+            neural_engine,
         };
-        Self::with_network(desc, nn_x_len, nn_y_len, |desc| {
-            let gpu = super::gpu::net::GpuNet::new(
-                desc,
-                Box::new(super::gpu::wgpu_dev::Gpu::new(false)?),
-            )?;
-            Ok(Arc::new(super::metal::Fallback::new(Arc::new(gpu), &why)))
-        })
+        Self::with_model(&model, nn_x_len, nn_y_len)
+    }
+
+    /// A model whose header alone is at hand, on the Neural Engine from the model compiled for
+    /// Core ML (`net_header`, not in KataGo).
+    ///
+    /// # Errors
+    ///
+    /// The model's inputs are not this engine's, or the Neural Engine cannot run it
+    /// (`metal::header_only`).
+    #[cfg(feature = "metal")]
+    pub(crate) fn new_on_neural_engine(
+        header: &super::net_header::NetHeader,
+        nn_x_len: usize,
+        nn_y_len: usize,
+        neural_engine: &super::metal::NeuralEngineUse,
+    ) -> Result<Self, ModelError> {
+        if header.num_input_channels != NUM_FEATURES_SPATIAL_V7
+            || header.num_input_global_channels != NUM_FEATURES_GLOBAL_V7
+        {
+            return Err(ModelError(format!(
+                "{}: this engine takes models with {NUM_FEATURES_SPATIAL_V7} spatial and {NUM_FEATURES_GLOBAL_V7} global inputs",
+                header.model.name
+            )));
+        }
+        let context = super::metal::header_only(header, nn_x_len, nn_y_len, neural_engine)?;
+        Ok(Self::on_context(context, nn_x_len, nn_y_len))
     }
 
     /// Loads a model to run on TensorRT with `settings`.
@@ -508,15 +512,18 @@ impl NNEvaluator {
         nn_y_len: usize,
         settings: super::trt::TrtSettings,
     ) -> Result<Self, ModelError> {
-        Self::new_tensorrt(&ModelDesc::load(path)?, nn_x_len, nn_y_len, settings)
+        Self::new_tensorrt(ModelDesc::load(path)?, nn_x_len, nn_y_len, settings)
     }
 
-    fn with_network(
-        desc: &ModelDesc,
+    /// Opens `model`'s device for nets of `nn_x_len × nn_y_len`. KataGo
+    /// `NNEvaluator::NNEvaluator`, which reads the description after making the context, since
+    /// that may change it.
+    fn with_model(
+        model: &dyn LoadedModel,
         nn_x_len: usize,
         nn_y_len: usize,
-        network: impl FnOnce(&ModelDesc) -> Result<Arc<dyn Backend>, ModelError>,
     ) -> Result<Self, ModelError> {
+        let desc = model.desc();
         if desc.num_input_channels as usize != NUM_FEATURES_SPATIAL_V7
             || desc.num_input_global_channels as usize != NUM_FEATURES_GLOBAL_V7
         {
@@ -525,17 +532,20 @@ impl NNEvaluator {
                 desc.name
             )));
         }
-        Ok(Self {
-            network: network(desc)?,
-            batcher: None,
-            model_name: desc.name.clone(),
-            model_version: desc.model_version,
-            num_policy_channels: desc.num_policy_channels as usize,
-            num_input_meta_channels: desc.num_input_meta_channels as usize,
-            post: desc.post_process_params,
-            prefer_pass_alive_under_suicide_rules: desc.prefer_pass_alive_under_suicide_rules,
-            prefer_exclude_territory_adjacent_to_atari: desc
-                .prefer_exclude_territory_adjacent_to_atari,
+        let context = model.create_context(&ContextParams {
+            nn_x_len,
+            nn_y_len,
+            log: Arc::new(|line| crate::messages::note(line)),
+        })?;
+        Ok(Self::on_context(context, nn_x_len, nn_y_len))
+    }
+
+    /// An evaluator on an opened device.
+    fn on_context(context: Arc<dyn ComputeContext>, nn_x_len: usize, nn_y_len: usize) -> Self {
+        Self {
+            model: context.model_header().clone(),
+            context,
+            batcher: OnceLock::new(),
             nn_x_len,
             nn_y_len,
             cache: None,
@@ -544,10 +554,10 @@ impl NNEvaluator {
                 default_symmetry: 0,
                 rand_seed: String::new(),
             },
-            direct_rand: Mutex::new(Rand::from_seed(":NNEvalServerThread:0")),
-            servers_ever_spawned: 0,
+            servers_ever_spawned: AtomicU64::new(0),
+            warmup_for_timing: false,
             rows: AtomicU64::new(0),
-        })
+        }
     }
 
     /// Keeps evaluations in a cache of `2^size_power_of_two` slots, or none for a negative
@@ -558,23 +568,29 @@ impl NNEvaluator {
 
     /// How the backend wants its evaluations batched.
     pub(crate) fn batch_policy(&self) -> BatchPolicy {
-        self.network.batch_policy()
+        self.context.batch_policy()
+    }
+
+    /// The server threads to run when the config does not say: 1 as KataGo, 2 on the Neural
+    /// Engine ([`ComputeContext::default_server_threads`]).
+    pub(crate) fn default_server_threads(&self) -> usize {
+        self.context.default_server_threads()
     }
 
     /// The backend's name, such as `"CPU"`.
     pub(crate) fn backend_name(&self) -> &'static str {
-        self.network.name()
+        self.context.name()
     }
 
     /// The device the net runs on, as the engine reports it at startup.
     #[must_use]
     pub fn device(&self) -> String {
-        self.network.device()
+        self.context.device()
     }
 
     /// The most positions one batch takes, once [`Self::start_servers`] has run.
     pub(crate) fn max_batch_size(&self) -> Option<usize> {
-        self.batcher.as_ref().map(Batcher::max_batch_size)
+        self.servers().map(Batcher::max_batch_size)
     }
 
     /// The positions the net computed and the batches it ran them in, since the last
@@ -582,52 +598,122 @@ impl NNEvaluator {
     /// `numBatchesProcessed`.
     pub fn stats(&self) -> (u64, u64) {
         let rows = self.rows.load(Ordering::Relaxed);
-        let batches = self.batcher.as_ref().map_or(rows, Batcher::batches);
+        let batches = self.servers().map_or(0, Batcher::batches);
         (rows, batches)
     }
 
     /// Starts counting again. KataGo `NNEvaluator::clearStats`.
     pub(crate) fn clear_stats(&self) {
         self.rows.store(0, Ordering::Relaxed);
-        if let Some(b) = &self.batcher {
+        if let Some(b) = self.servers() {
             b.clear_batches();
         }
     }
 
-    /// Readies the backend for batches of up to `max_batch_size`; TensorRT builds its engine.
-    ///
-    /// # Errors
-    ///
-    /// The backend could not be readied.
-    pub fn prepare(&self, max_batch_size: usize) -> Result<(), BackendError> {
-        self.network.prepare(max_batch_size)
-    }
-
     /// Evaluates through `num_threads` server threads that gather up to `max_batch_size`
-    /// waiting positions into each batch, stopping the ones running before. KataGo
+    /// waiting positions into each batch, stopping the ones running before, and returns when
+    /// each has readied the device for its batches (TensorRT builds its engine then). KataGo
     /// `NNEvaluator::killServerThreads`, `setNumThreads` and `spawnServerThreads`; the Eigen
     /// backend's batch size is 2 (`Setup::initializeNNEvaluator`; the engine uses 1,
     /// `engine::CPU_MAX_BATCH_SIZE`).
     ///
+    /// An evaluator on which this was not called starts one thread for batches of 1 at its
+    /// first evaluation.
+    ///
     /// # Errors
     ///
-    /// A thread could not be started.
+    /// A thread could not be started, or could not ready the device.
     pub fn start_servers(
         &mut self,
         num_threads: usize,
         max_batch_size: usize,
-    ) -> std::io::Result<()> {
-        self.batcher = None;
-        let batcher = Batcher::start(
-            Arc::clone(&self.network),
+    ) -> Result<(), BackendError> {
+        // The old threads free their handles before the new ones take the device's memory.
+        self.batcher = OnceLock::new();
+        self.batcher = OnceLock::from(Ok(self.spawn_servers(num_threads, max_batch_size)?));
+        Ok(())
+    }
+
+    /// KataGo `NNEvaluator::spawnServerThreads`.
+    fn spawn_servers(
+        &self,
+        num_threads: usize,
+        max_batch_size: usize,
+    ) -> Result<Batcher, BackendError> {
+        let spawned = u64::try_from(num_threads).unwrap_or(u64::MAX);
+        let first = self
+            .servers_ever_spawned
+            .fetch_add(spawned, Ordering::Relaxed);
+        Batcher::start(
+            Arc::clone(&self.context),
             num_threads,
             max_batch_size,
             &self.symmetry,
-            self.servers_ever_spawned,
-        )?;
-        self.servers_ever_spawned += u64::try_from(batcher.num_threads()).unwrap_or(u64::MAX);
-        self.batcher = Some(batcher);
-        Ok(())
+            first,
+            self.warmup()?,
+        )
+    }
+
+    /// Whether the server threads started from now on run the fuller warmup a backend asks for
+    /// before its speed is measured. KataGo 1.19.0 `NNEvaluator::setWarmupForTiming`.
+    pub(crate) fn set_warmup_for_timing(&mut self, for_timing: bool) {
+        self.warmup_for_timing = for_timing;
+    }
+
+    /// The empty board that readies each handle. KataGo 1.19.0
+    /// `NNEvaluator::maybeWarmupComputeHandle`.
+    fn warmup(&self) -> Result<Warmup, BackendError> {
+        let (x_len, y_len) = (self.nn_x_len, self.nn_y_len);
+        let board = Board::new(x_len, y_len).map_err(|e| BackendError(e.to_string()))?;
+        let modes = BoardHistoryModes {
+            always_compute_pass_alive_under_suicide_rules: self
+                .model
+                .prefer_pass_alive_under_suicide_rules,
+            exclude_territory_adjacent_to_atari: self
+                .model
+                .prefer_exclude_territory_adjacent_to_atari,
+        };
+        let rules = Rules::tromp_taylorish();
+        let hist = BoardHistory::new(&board, Player::Black, rules, 0, modes);
+        let mut spatial = vec![0.0; x_len * y_len * NUM_FEATURES_SPATIAL_V7];
+        let mut global = vec![0.0; NUM_FEATURES_GLOBAL_V7];
+        fill_row_v7(
+            &board,
+            &hist,
+            Player::Black,
+            &MiscNNInputParams::default(),
+            x_len,
+            y_len,
+            true,
+            &mut spatial,
+            &mut global,
+        );
+        let meta = (self.model.num_input_meta_channels > 0).then(|| {
+            let mut row = vec![0.0; self.model.num_input_meta_channels];
+            let profile = SgfMetadata::dummy_warmup_profile();
+            profile.fill_row(&mut row, Player::Black, x_len * y_len);
+            row
+        });
+        Ok(Warmup {
+            x_len,
+            y_len,
+            spatial,
+            global,
+            meta,
+            for_timing: self.warmup_for_timing,
+        })
+    }
+
+    /// The server threads, if they run.
+    fn servers(&self) -> Option<&Batcher> {
+        self.batcher.get().and_then(|started| started.as_ref().ok())
+    }
+
+    /// Whether any server thread's net computes in fp16; false before they run. KataGo
+    /// `NNEvaluator::isAnyThreadUsingFP16`.
+    #[must_use]
+    pub fn is_any_thread_using_fp16(&self) -> bool {
+        self.servers().is_some_and(Batcher::is_any_using_fp16)
     }
 
     /// Evaluates with a random symmetry, drawn from each server thread's generator seeded
@@ -641,11 +727,7 @@ impl NNEvaluator {
             default_symmetry: 0,
             rand_seed: rand_seed.unwrap_or_default().to_owned(),
         };
-        self.direct_rand = Mutex::new(Rand::from_seed(&format!(
-            "{}:NNEvalServerThread:0",
-            self.symmetry.rand_seed
-        )));
-        if let Some(b) = &self.batcher {
+        if let Some(b) = self.servers() {
             b.set_symmetry_choice(self.symmetry.do_randomize, self.symmetry.default_symmetry);
         }
     }
@@ -660,31 +742,31 @@ impl NNEvaluator {
     /// The model's internal name.
     #[must_use]
     pub fn model_name(&self) -> &str {
-        &self.model_name
+        &self.model.name
     }
 
     /// The model's format version.
     #[must_use]
     pub fn model_version(&self) -> i32 {
-        self.model_version
+        self.model.model_version
     }
 
     /// Whether the model reports short-term errors. KataGo `NNEvaluator::supportsShorttermError`.
     #[must_use]
     pub fn supports_shortterm_error(&self) -> bool {
-        self.model_version >= 9
+        self.model.model_version >= 9
     }
 
     /// KataGo `NNEvaluator::modelPreferPassAliveUnderSuicideRules`.
     #[must_use]
     pub fn prefer_pass_alive_under_suicide_rules(&self) -> bool {
-        self.prefer_pass_alive_under_suicide_rules
+        self.model.prefer_pass_alive_under_suicide_rules
     }
 
     /// KataGo `NNEvaluator::modelPreferExcludeTerritoryAdjacentToAtari`.
     #[must_use]
     pub fn prefer_exclude_territory_adjacent_to_atari(&self) -> bool {
-        self.prefer_exclude_territory_adjacent_to_atari
+        self.model.prefer_exclude_territory_adjacent_to_atari
     }
 
     /// Width and height of the net.
@@ -696,15 +778,15 @@ impl NNEvaluator {
     /// Whether the model needs SGF metadata inputs (a human model).
     #[must_use]
     pub fn requires_sgf_metadata(&self) -> bool {
-        self.num_input_meta_channels > 0
+        self.model.num_input_meta_channels > 0
     }
 
     /// Waits for the next batch being run to finish, if any evaluation is under way. KataGo
     /// `NNEvaluator::waitForNextNNEvalIfAny`, which a search thread calls at a finished game
-    /// so that it does not run far ahead of the threads waiting on the net. Without server
-    /// threads, returns at once.
+    /// so that it does not run far ahead of the threads waiting on the net. Before the server
+    /// threads run, returns at once.
     pub fn wait_for_next_nn_eval_if_any(&self) {
-        if let Some(b) = &self.batcher {
+        if let Some(b) = self.servers() {
             b.wait_for_next_nn_eval_if_any();
         }
     }
@@ -792,7 +874,7 @@ impl NNEvaluator {
             );
         };
         let mut hash_params = *params;
-        if self.num_input_meta_channels > 0 {
+        if self.model.num_input_meta_channels > 0 {
             hash_params.policy_optimism = 0.0;
         }
         let mut hash = nn_hash(board, hist, next_player, &hash_params);
@@ -833,17 +915,17 @@ impl NNEvaluator {
         &self,
         sgf_meta: Option<&'a SgfMetadata>,
     ) -> Result<Option<&'a SgfMetadata>, EvalError> {
-        if self.num_input_meta_channels == 0 {
+        if self.model.num_input_meta_channels == 0 {
             return Ok(None);
         }
         match sgf_meta {
             None => Err(EvalError(format!(
                 "SGFMetadata is required for {} but was not provided",
-                self.model_name
+                self.model.name
             ))),
             Some(meta) if !meta.initialized => Err(EvalError(format!(
                 "SGFMetadata is required for {} but was not initialized. Did you specify humanSLProfile=... in katago's config or via overrides?",
-                self.model_name
+                self.model.name
             ))),
             Some(meta) => Ok(Some(meta)),
         }
@@ -867,11 +949,11 @@ impl NNEvaluator {
             )));
         }
         let mut params = *params;
-        if self.num_input_meta_channels > 0 {
+        if self.model.num_input_meta_channels > 0 {
             params.policy_optimism = 0.0;
         }
         let meta_row = self.required_meta(sgf_meta)?.map(|meta| {
-            let mut row = vec![0.0; self.num_input_meta_channels];
+            let mut row = vec![0.0; self.model.num_input_meta_channels];
             meta.fill_row(&mut row, next_player, board.x_size() * board.y_size());
             row
         });
@@ -908,7 +990,10 @@ impl NNEvaluator {
                 *v = if y >= board.y_size() || x >= board.x_size() {
                     0.0
                 } else {
-                    let t = (*v * self.post.output_scale_multiplier).tanh();
+                    if !v.is_finite() {
+                        return Err(EvalError("Got nonfinite for ownership".to_owned()));
+                    }
+                    let t = (*v * self.model.post_process_params.output_scale_multiplier).tanh();
                     if next_player == Player::White { t } else { -t }
                 };
             }
@@ -918,8 +1003,8 @@ impl NNEvaluator {
     }
 
     /// Runs the net on one row, whose spatial features are without the symmetry, through the
-    /// server threads (which choose a symmetry not given), or here without them. Gives the
-    /// outputs and the symmetry they were computed in.
+    /// server threads, which choose a symmetry not given. Gives the outputs and the symmetry
+    /// they were computed in.
     fn run_net(
         &self,
         row_spatial: &[f32],
@@ -927,39 +1012,18 @@ impl NNEvaluator {
         meta: Option<&[f32]>,
         symmetry: i32,
     ) -> Result<(NetOutput, i32), BackendError> {
-        let (nx, ny) = (self.nn_x_len, self.nn_y_len);
-        let input = |spatial| NetInput {
+        let input = NetInput {
             batch: 1,
-            x_len: nx,
-            y_len: ny,
-            spatial,
+            x_len: self.nn_x_len,
+            y_len: self.nn_y_len,
+            spatial: row_spatial,
             global,
             meta,
         };
-        if let Some(batcher) = &self.batcher {
-            return batcher.evaluate(&input(row_spatial), symmetry);
+        match self.batcher.get_or_init(|| self.spawn_servers(1, 1)) {
+            Ok(servers) => servers.evaluate(&input, symmetry),
+            Err(e) => Err(e.clone()),
         }
-        // KataGo `NNEvaluator::serve`: a symmetry for rows that do not give one.
-        let symmetry = match symmetry {
-            SYMMETRY_NOT_SPECIFIED if self.symmetry.do_randomize => {
-                let mut rand = self
-                    .direct_rand
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                i32::try_from(rand.next_u32_below(NUM_SYMMETRIES.unsigned_abs())).expect("below 8")
-            }
-            SYMMETRY_NOT_SPECIFIED => self.symmetry.default_symmetry,
-            s => s,
-        };
-        let mut spatial = vec![0.0; row_spatial.len()];
-        let shape = TensorShape {
-            n: 1,
-            h: ny,
-            w: nx,
-            c: NUM_FEATURES_SPATIAL_V7,
-        };
-        copy_inputs_with_symmetry(row_spatial, &mut spatial, shape, true, symmetry);
-        Ok((self.network.apply(&input(&spatial))?, symmetry))
     }
 
     /// The policy logits and ownership, symmetry undone, with policy optimism applied.
@@ -967,9 +1031,9 @@ impl NNEvaluator {
     fn unpack(&self, raw: &NetOutput, symmetry: i32, optimism: f32, owner: bool) -> NNOutput {
         let (nx, ny) = (self.nn_x_len, self.nn_y_len);
         let area = nx * ny;
-        let pc = self.num_policy_channels;
+        let pc = self.model.num_policy_channels;
         let mut policy_probs = vec![0.0; area + 1];
-        if pc == 2 || (pc == 4 && self.model_version >= 16) {
+        if pc == 2 || (pc == 4 && self.model.model_version >= 16) {
             let mixed: Vec<f32> = raw
                 .policy
                 .chunks_exact(pc)
@@ -1009,7 +1073,7 @@ impl NNEvaluator {
     /// The value channels by model version. KataGo `NeuralNet::getOutput` in `eigenbackend.cpp`.
     fn raw_values(&self, value: &[f32], score: &[f32]) -> RawValues {
         let (score_mean, score_stdev, lead, var_time_left, wl_error, score_error) =
-            match self.model_version {
+            match self.model.model_version {
                 9.. => (score[0], score[1], score[2], score[3], score[4], score[5]),
                 8 => (score[0], score[1], score[2], score[3], 0.0, 0.0),
                 _ => (score[0], score[1], score[0], 0.0, 0.0, 0.0),
@@ -1038,7 +1102,8 @@ impl NNEvaluator {
     ) -> Result<(), EvalError> {
         let (nx, ny) = (self.nn_x_len, self.nn_y_len);
         let policy = &mut out.policy_probs;
-        let scaling = self.post.output_scale_multiplier / params.nn_policy_temperature;
+        let scaling =
+            self.model.post_process_params.output_scale_multiplier / params.nn_policy_temperature;
         let is_legal: Vec<bool> = (0..policy.len())
             .map(|i| {
                 hist.is_legal(
@@ -1051,6 +1116,11 @@ impl NNEvaluator {
         let mut max_policy = -1e25f32;
         for (p, &legal) in policy.iter_mut().zip(&is_legal) {
             *p = if legal { *p * scaling } else { -1e30 };
+            // Each move is checked, as the cap on the pass below would hide a pass logit that
+            // is not finite from the check of the sum.
+            if !p.is_finite() {
+                return Err(EvalError("Got nonfinite for policy".to_owned()));
+            }
             max_policy = max_policy.max(*p);
         }
         let legal_count = is_legal.iter().filter(|&&l| l).count();
@@ -1098,7 +1168,7 @@ impl NNEvaluator {
         raw: &RawValues,
         out: &mut NNOutput,
     ) -> Result<(), EvalError> {
-        let p = &self.post;
+        let p = &self.model.post_process_params;
         let scale = f64::from(p.output_scale_multiplier);
         let win_logits = f64::from(raw.win) * scale;
         let loss_logits = f64::from(raw.loss) * scale;
@@ -1133,7 +1203,7 @@ impl NNEvaluator {
 
         let wl_pre = f64::from(raw.shortterm_winloss_error) * scale;
         let score_pre = f64::from(raw.shortterm_score_error) * scale;
-        let (wl_error, score_error) = match self.model_version {
+        let (wl_error, score_error) = match self.model.model_version {
             14.. => {
                 let s = soft_plus(wl_pre * 0.5);
                 let t = soft_plus(score_pre * 0.5);
@@ -1174,7 +1244,7 @@ impl NNEvaluator {
         };
         out.white_score_mean_sq = score_mean_sq as f32;
         out.white_lead = if white { lead as f32 } else { -(lead as f32) };
-        if self.model_version >= 9 {
+        if self.model.model_version >= 9 {
             out.var_time_left = var_time_left as f32;
             out.shortterm_winloss_error = wl_error as f32;
             out.shortterm_score_error = score_error as f32;
@@ -1184,5 +1254,168 @@ impl NNEvaluator {
             out.shortterm_score_error = -1.0;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::backend::{ComputeHandle, HandleParams, SharedHandle};
+    use super::*;
+
+    fn b10c128() -> ModelDesc {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        ModelDesc::load(&root.join("reference/model/kata1-b10c128-s1141046784-d204142634.txt.gz"))
+            .unwrap()
+    }
+
+    fn cpu(desc: &ModelDesc) -> NNEvaluator {
+        NNEvaluator::new(desc, 9, 9, BackendKind::Cpu, WeightPrecision::F32).unwrap()
+    }
+
+    /// The evaluation of the empty 9x9 board, its symmetry left to the evaluator.
+    fn evaluate(eval: &NNEvaluator) -> Result<NNOutput, EvalError> {
+        let board = Board::new(9, 9).unwrap();
+        let rules = Rules::parse("japanese").unwrap();
+        let hist = BoardHistory::new(
+            &board,
+            Player::Black,
+            rules,
+            0,
+            BoardHistoryModes::default(),
+        );
+        let params = MiscNNInputParams::default();
+        eval.evaluate(&board, &hist, Player::Black, None, &params, true)
+    }
+
+    #[test]
+    fn the_first_evaluation_starts_the_server_not_started() {
+        let desc = b10c128();
+        let mut started = cpu(&desc);
+        started.set_randomize(Some("seed"));
+        started.start_servers(1, 1).unwrap();
+        let mut unstarted = cpu(&desc);
+        unstarted.set_randomize(Some("seed"));
+        assert_eq!(unstarted.max_batch_size(), None);
+        for _ in 0..4 {
+            assert_eq!(
+                evaluate(&unstarted).unwrap(),
+                evaluate(&started).unwrap(),
+                "the same symmetries drawn"
+            );
+        }
+        assert_eq!(unstarted.max_batch_size(), Some(1));
+        assert_eq!(unstarted.stats(), (4, 4));
+    }
+
+    /// A model whose context scales the outputs, and whose handles cannot be made.
+    struct Scaling(ModelDesc);
+
+    struct ScalingContext(ModelHeader);
+
+    impl LoadedModel for Scaling {
+        fn desc(&self) -> &ModelDesc {
+            &self.0
+        }
+        fn create_context(&self, _: &ContextParams) -> Result<Arc<dyn ComputeContext>, ModelError> {
+            let mut header = ModelHeader::from(&self.0);
+            header.post_process_params.output_scale_multiplier = 8.0;
+            Ok(Arc::new(ScalingContext(header)))
+        }
+    }
+
+    impl ComputeContext for ScalingContext {
+        fn name(&self) -> &'static str {
+            "scaling"
+        }
+        fn batch_policy(&self) -> BatchPolicy {
+            BatchPolicy::Dynamic
+        }
+        fn model_header(&self) -> &ModelHeader {
+            &self.0
+        }
+        fn create_handle(
+            self: Arc<Self>,
+            _: &HandleParams,
+        ) -> Result<Box<dyn ComputeHandle>, BackendError> {
+            Err(BackendError("no room".to_owned()))
+        }
+    }
+
+    /// A net that gives the same outputs for every position of a batch of 1.
+    struct Constant(ModelDesc, NetOutput);
+
+    struct ConstantContext(ModelHeader, NetOutput);
+
+    impl LoadedModel for Constant {
+        fn desc(&self) -> &ModelDesc {
+            &self.0
+        }
+        fn create_context(&self, _: &ContextParams) -> Result<Arc<dyn ComputeContext>, ModelError> {
+            let header = ModelHeader::from(&self.0);
+            Ok(Arc::new(ConstantContext(header, self.1.clone())))
+        }
+    }
+
+    impl ComputeContext for ConstantContext {
+        fn name(&self) -> &'static str {
+            "constant"
+        }
+        fn batch_policy(&self) -> BatchPolicy {
+            BatchPolicy::Dynamic
+        }
+        fn model_header(&self) -> &ModelHeader {
+            &self.0
+        }
+        fn create_handle(
+            self: Arc<Self>,
+            _: &HandleParams,
+        ) -> Result<Box<dyn ComputeHandle>, BackendError> {
+            let run = |c: &Self, _: &NetInput<'_>| Ok(c.1.clone());
+            Ok(Box::new(SharedHandle::new(self, run, false)))
+        }
+    }
+
+    #[test]
+    fn outputs_that_are_not_finite_are_errors() {
+        let desc = b10c128();
+        let area = 81;
+        let channels = ModelHeader::from(&desc).num_policy_channels;
+        let zeros = NetOutput {
+            policy: vec![0.0; area * channels],
+            policy_pass: vec![0.0; channels],
+            value: vec![0.0; 3],
+            score_value: vec![0.0; 6],
+            ownership: vec![0.0; area],
+        };
+        let evaluate_net = |change: fn(&mut NetOutput)| {
+            let mut out = zeros.clone();
+            change(&mut out);
+            let model = Constant(desc.clone(), out);
+            evaluate(&NNEvaluator::with_model(&model, 9, 9).unwrap()).map(drop)
+        };
+        let error = |what: &str| Err(EvalError(format!("Got nonfinite for {what}")));
+        assert_eq!(evaluate_net(|_| {}), Ok(()));
+        // The cap on the pass would hide this one from the sum of the policy.
+        let pass = evaluate_net(|o| o.policy_pass.fill(f32::NEG_INFINITY));
+        assert_eq!(pass, error("policy"));
+        let owner = evaluate_net(|o| o.ownership[40] = f32::NAN);
+        assert_eq!(owner, error("ownership"));
+    }
+
+    #[test]
+    fn outputs_are_read_as_the_context_scales_them() {
+        let eval = NNEvaluator::with_model(&Scaling(b10c128()), 9, 9).unwrap();
+        let scale = eval.model.post_process_params.output_scale_multiplier;
+        assert!((scale - 8.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn a_server_that_cannot_start_is_an_error_at_the_start_and_at_an_evaluation() {
+        let mut eval = NNEvaluator::with_model(&Scaling(b10c128()), 9, 9).unwrap();
+        assert_eq!(evaluate(&eval), Err(EvalError("no room".to_owned())));
+        assert_eq!(
+            eval.start_servers(2, 8),
+            Err(BackendError("no room".to_owned()))
+        );
     }
 }

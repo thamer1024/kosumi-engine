@@ -9,15 +9,17 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 
 use crate::analysis::{Analyzer, ModelInfo, RequestHandler, parse_report_analysis_winrates};
-use crate::benchmark::{BenchmarkRunner, BenchmarkSetup};
+use crate::batch_setup::fixed_shape_max_batch_size;
+use crate::benchmark::{BenchmarkRunner, BenchmarkSetup, Variant};
 use crate::config::{Config, ConfigError};
 use crate::core::rand::Rand;
 use crate::dispatch::{self, Dispatch};
 use crate::json_format::to_katago_json;
 use crate::nn::backend::{BackendKind, BatchPolicy};
-use crate::nn::desc::{ModelDesc, ModelError};
+use crate::nn::desc::ModelError;
 use crate::nn::eval::{NNEvaluator, WeightPrecision};
 use crate::nn::inputs::MAX_BOARD_LEN;
+use crate::nn::net_header::Net;
 use crate::query::QuerySettings;
 use crate::search::params::SearchParams;
 
@@ -142,6 +144,9 @@ pub struct StartInfo {
     /// tuner's progress and TensorRT's errors, each without its line end. The engine writes
     /// nothing itself; later messages wait for [`crate::take_messages`]. Not in KataGo.
     pub messages: Vec<String>,
+    /// Whether the settings measured for this machine and the main model are in use, layered
+    /// between the config files and `-override-config` (`benchmark` with `save`). Not in KataGo.
+    pub tuning: crate::tuning::Tuning,
 }
 
 /// An error that keeps the engine from starting.
@@ -218,7 +223,7 @@ impl Engine {
         args: &EngineArgs,
         on_response: impl FnMut(String) + Send + 'static,
     ) -> Result<(Self, StartInfo), StartError> {
-        let config = read_config(args)?;
+        let (config, tuning) = read_config(args)?;
         // KataGo reads it first; this engine has no `-analysis-threads` argument.
         let num_analysis_threads = config.get_int("numAnalysisThreads", 1, 16384)?;
         let for_deterministic_testing = if config.contains("forDeterministicTesting") {
@@ -233,21 +238,22 @@ impl Engine {
         let default_perspective =
             parse_report_analysis_winrates(&config, None).map_err(StartError::Params)?;
         let (nn_x_len, nn_y_len) = nn_len(&config)?;
-        let mut descs = Vec::new();
+        // Each is a model file, or the header of one (`nn::net_header`, not in KataGo).
+        let mut nets = Vec::new();
         let mut models = Vec::new();
         for path in std::iter::once(&args.model).chain(&args.human_model) {
-            let desc = ModelDesc::load(path).map_err(StartError::Model)?;
+            let net = Net::load(path).map_err(StartError::Model)?;
             models.push(ModelInfo {
                 name: path.display().to_string(),
-                internal_name: desc.name.clone(),
+                internal_name: net.name().to_owned(),
                 max_batch_size: CPU_MAX_BATCH_SIZE as u32,
-                uses_human_sl_profile: desc.meta_encoder_version > 0,
-                version: desc.model_version,
+                uses_human_sl_profile: net.meta_encoder_version() > 0,
+                version: net.model_version(),
                 using_fp16: String::new(),
             });
-            descs.push(desc);
+            nets.push(net);
         }
-        let settings = QuerySettings::from_config(&config, descs[0].model_version)?;
+        let settings = QuerySettings::from_config(&config, nets[0].model_version())?;
         // KataGo MainCmds::analysis.
         let expected_concurrent_evals =
             num_analysis_threads.saturating_mul(default_params.num_threads);
@@ -260,10 +266,7 @@ impl Engine {
         #[cfg(any(feature = "cuda", feature = "tensorrt"))]
         crate::nn::nvidia::look_in(args.nvidia_runtime_dir.as_deref());
         // `Auto` tries the backends in turn (DIFFERENCES.md); any other is the one tried.
-        let candidates = match args.backend {
-            BackendKind::Auto => BackendKind::auto_order(),
-            kind => vec![kind],
-        };
+        let candidates = only_metal_for_headers(backend_candidates(args, &config)?, &nets);
         // With `Auto`, a GPU backend whose start stopped the process before is passed over
         // (`trials`); the CPU is always tried.
         let trials = (args.backend == BackendKind::Auto).then(|| {
@@ -292,14 +295,21 @@ impl Engine {
             if let Some(t) = recorded {
                 t.begin(kind.label());
             }
-            let attempt = start_evaluators(
-                &descs,
-                &config,
-                (nn_x_len, nn_y_len),
-                kind,
-                &mut rand,
-                expected_concurrent_evals,
-            );
+            let device = if args.backend == BackendKind::Auto {
+                check_auto_device(kind, &config)
+            } else {
+                Ok(())
+            };
+            let attempt = device.and_then(|()| {
+                start_evaluators(
+                    &nets,
+                    &config,
+                    (nn_x_len, nn_y_len),
+                    kind,
+                    &mut rand,
+                    expected_concurrent_evals,
+                )
+            });
             if let Some(t) = recorded {
                 t.end();
             }
@@ -350,13 +360,38 @@ impl Engine {
             max_board_len: nn_x_len.min(nn_y_len),
             make_evaluator: {
                 let config = config.clone();
+                let asked = args.backend;
                 Box::new(
-                    move |desc: &ModelDesc, max_threads: i32, board_size: usize| {
-                        benchmark_evaluator(&config, desc, board_size, started_on, max_threads)
+                    move |net: &Net, variant: &Variant, max_threads: i32, board: usize| {
+                        let mut config = config.clone();
+                        config
+                            .apply_override_arg(&variant.overrides)
+                            .map_err(|e| e.to_string())?;
+                        // Comparing configurations (`tune: "all"`) measures the nets as the
+                        // engine runs them, with the mask unless the config says otherwise;
+                        // KataGo's `benchmark`, and `tune: "threads"`, build them without it.
+                        if !variant.overrides.is_empty() && !config.contains("requireMaxBoardSize")
+                        {
+                            config
+                                .apply_override_arg("requireMaxBoardSize=false")
+                                .map_err(|e| e.to_string())?;
+                        }
+                        // As at start, `auto` passes over devices that are only the CPU; the
+                        // backend the engine runs on was looked at then.
+                        if asked == BackendKind::Auto && variant.backend != started_on {
+                            check_auto_device(variant.backend, &config)
+                                .map_err(|e| e.to_string())?;
+                        }
+                        benchmark_evaluator(&config, net, board, variant.backend, max_threads)
                             .map_err(|e| e.to_string())
                     },
                 )
             },
+            backends: tunable_backends(args.backend, trials.as_ref()),
+            backend_asked: args.backend,
+            trials,
+            home_data_dir: home_data_dir(&config),
+            num_analysis_threads,
         };
         let analyzer = Analyzer {
             evaluator,
@@ -386,6 +421,7 @@ impl Engine {
             git_rev: env!("KOSUMI_GIT_REV"),
             config: config_in_effect,
             messages: crate::messages::take_messages(),
+            tuning,
         };
 
         let (tx, rx) = mpsc::channel::<String>();
@@ -526,10 +562,10 @@ fn precision(backend: BackendKind, fp16: Option<bool>) -> WeightPrecision {
     }
 }
 
-/// The evaluators of the models in `descs` on `backend`, configured and ready, and the
+/// The evaluators of the models in `nets` on `backend`, configured and ready, and the
 /// `useFP16` the models report (`true`, `false` or `auto`).
 fn start_evaluators(
-    descs: &[ModelDesc],
+    nets: &[Net],
     config: &Config,
     nn_len: (usize, usize),
     backend: BackendKind,
@@ -545,8 +581,8 @@ fn start_evaluators(
     .to_owned();
     let precision = precision(backend, fp16);
     let mut evaluators = Vec::new();
-    for desc in descs {
-        let evaluator = new_evaluator(desc, config, nn_len, backend, (fp16, precision))?;
+    for net in nets {
+        let evaluator = new_evaluator(net, config, nn_len, backend, (fp16, precision))?;
         evaluators.push(configure_evaluator(
             evaluator,
             config,
@@ -557,36 +593,115 @@ fn start_evaluators(
     Ok((evaluators, using_fp16))
 }
 
+/// How the config has a Metal net use the Neural Engine.
+#[cfg(feature = "metal")]
+fn neural_engine_use(config: &Config) -> Result<crate::nn::metal::NeuralEngineUse, StartError> {
+    Ok(crate::nn::metal::NeuralEngineUse {
+        // Not a KataGo key: the folder of the models compiled for the Neural Engine
+        // (`nn/metal/coreml.rs`, DIFFERENCES.md).
+        coreml_dir: config
+            .get("coremlModelDir")
+            .filter(|d| !d.is_empty())
+            .map(PathBuf::from),
+        devices: crate::batch_setup::metal_devices(config)?,
+        mix_by_default: crate::batch_setup::server_threads_left_to_backend(config),
+        // Not a KataGo key: Metal Fused or KataGo's net, as a measurement chose.
+        use_fused: if config.contains("metalUseFused") {
+            config.get_enabled("metalUseFused")?
+        } else {
+            None
+        },
+        // KataGo's `requireMaxBoardSize` (`Setup::initializeNNEvaluators`, false by default).
+        exact_board: config.contains("requireMaxBoardSize")
+            && config.get_bool("requireMaxBoardSize")?,
+    })
+}
+
+/// An evaluator of a model whose header alone is at hand: on Metal's Neural Engine, and an
+/// error on any other backend, which would need the model's weights.
+fn header_evaluator(
+    header: &crate::nn::net_header::NetHeader,
+    config: &Config,
+    (nn_x_len, nn_y_len): (usize, usize),
+    backend: BackendKind,
+) -> Result<NNEvaluator, StartError> {
+    #[cfg(feature = "metal")]
+    if backend == BackendKind::Metal {
+        let neural_engine = neural_engine_use(config)?;
+        return NNEvaluator::new_on_neural_engine(header, nn_x_len, nn_y_len, &neural_engine)
+            .map_err(StartError::Model);
+    }
+    let _ = (config, nn_x_len, nn_y_len);
+    Err(StartError::Model(ModelError(format!(
+        "{}: a net header runs on the Neural Engine alone (the Metal backend), not on {}; \
+         start with the model file to run it elsewhere",
+        header.model.name,
+        backend.label()
+    ))))
+}
+
 /// An evaluator on `backend`, which for TensorRT takes its settings from the config.
 fn new_evaluator(
-    desc: &ModelDesc,
+    net: &Net,
     config: &Config,
     (nn_x_len, nn_y_len): (usize, usize),
     backend: BackendKind,
     (fp16, precision): (Option<bool>, WeightPrecision),
 ) -> Result<NNEvaluator, StartError> {
+    let desc = match net {
+        Net::Model(desc) => desc.as_ref(),
+        Net::Header(header) => {
+            return header_evaluator(header, config, (nn_x_len, nn_y_len), backend);
+        }
+    };
     #[cfg(feature = "tensorrt")]
     if backend == BackendKind::TensorRt {
-        return NNEvaluator::new_tensorrt(desc, nn_x_len, nn_y_len, trt_settings(config, fp16)?)
-            .map_err(StartError::Model);
+        return NNEvaluator::new_tensorrt(
+            desc.clone(),
+            nn_x_len,
+            nn_y_len,
+            trt_settings(config, fp16)?,
+        )
+        .map_err(StartError::Model);
     }
     #[cfg(feature = "cuda")]
     if backend == BackendKind::Cuda {
-        return NNEvaluator::new_cuda(desc, nn_x_len, nn_y_len, cuda_settings(config, fp16)?)
-            .map_err(StartError::Model);
+        return NNEvaluator::new_cuda(
+            desc.clone(),
+            nn_x_len,
+            nn_y_len,
+            cuda_settings(config, fp16)?,
+        )
+        .map_err(StartError::Model);
     }
     #[cfg(feature = "opencl")]
     if backend == BackendKind::OpenCl {
-        return NNEvaluator::new_opencl(desc, nn_x_len, nn_y_len, &opencl_settings(config, fp16)?)
-            .map_err(StartError::Model);
+        return NNEvaluator::new_opencl(
+            desc.clone(),
+            nn_x_len,
+            nn_y_len,
+            opencl_settings(config, fp16)?,
+        )
+        .map_err(StartError::Model);
     }
     // Metal Fused keeps its choice of net under the home data directory, as `~/.katago` by
     // default (`metal::autoselect`).
     #[cfg(feature = "metal")]
     if backend == BackendKind::Metal {
         let path = home_data_dir(config).join("metalfused/autoselect.txt");
-        return NNEvaluator::new_metal(desc, nn_x_len, nn_y_len, fp16 != Some(false), Some(path))
-            .map_err(StartError::Model);
+        let pad = crate::batch_setup::metal_pad_batch(config)?;
+        let fp16 = fp16 != Some(false);
+        let neural_engine = neural_engine_use(config)?;
+        return NNEvaluator::new_metal(
+            desc,
+            nn_x_len,
+            nn_y_len,
+            fp16,
+            pad,
+            Some(path),
+            neural_engine,
+        )
+        .map_err(StartError::Model);
     }
     let _ = fp16;
     // Not a KataGo key: the CPU's Winograd tiles hold the 3×3 weights four times as large,
@@ -602,8 +717,8 @@ fn new_evaluator(
 
 /// The settings of KataGo 1.18.1's TensorRT backend: `homeDataDir` (`Setup::
 /// loadHomeDataDirOverride`), `requireMaxBoardSize` (`Setup::initializeNNEvaluators`, by
-/// default false in the analysis engine) and `trtTransformerNHWC` (`trtbackend.cpp`
-/// `createComputeContext`, by default true).
+/// default false in the analysis engine), and `trtTransformerNHWC` (by default true) and
+/// `trtDumpDebugPlanToDir` (by default none; both `trtbackend.cpp` `createComputeContext`).
 #[cfg(feature = "tensorrt")]
 fn trt_settings(
     config: &Config,
@@ -629,13 +744,17 @@ fn trt_settings(
             .map(std::path::PathBuf::from),
         require_exact_nn_len,
         transformer_nhwc: flag("trtTransformerNHWC", true)?,
+        dump_debug_plan_to_dir: config
+            .get("trtDumpDebugPlanToDir")
+            .filter(|d| !d.is_empty())
+            .map(std::path::PathBuf::from),
         ..crate::nn::trt::TrtSettings::new()
     })
 }
 
-/// The settings of KataGo 1.18.1's CUDA backend: `cudaUseNHWC`, `cudaUse1x1Matmul`,
-/// `cudaUseMmaAttention`, `cudaFuseResidualNorm` and `cudaCombineQKV` (`cudaandrocmbackend.inc`
-/// `createComputeContext`), `cudaDeviceToUse` and `requireMaxBoardSize`
+/// The settings of KataGo 1.19.0's CUDA backend: `cudaUseNHWC`, `cudaUse1x1Matmul`,
+/// `cudaUseMmaAttention`, `cudaMmaAttentionFP16Accum`, `cudaUseCudaGraphs`,
+/// `cudaFuseResidualNorm` and `cudaCombineQKV` (`cudaandrocmbackend.inc` `createComputeContext`), `cudaDeviceToUse` and `requireMaxBoardSize`
 /// (`Setup::initializeNNEvaluators`, for server thread 0).
 #[cfg(feature = "cuda")]
 fn cuda_settings(
@@ -670,6 +789,12 @@ fn cuda_settings(
         nhwc: enabled("cudaUseNHWC")?,
         use_1x1_matmul: enabled("cudaUse1x1Matmul")?,
         use_mma_attention: enabled("cudaUseMmaAttention")?,
+        mma_accumulation: if flag("cudaMmaAttentionFP16Accum", true)? {
+            crate::nn::cuda::MmaAccumulation::Fp16
+        } else {
+            crate::nn::cuda::MmaAccumulation::Fp32
+        },
+        use_cuda_graphs: enabled("cudaUseCudaGraphs")?,
         fuse_residual_norm: flag("cudaFuseResidualNorm", true)?,
         combine_qkv: flag("cudaCombineQKV", true)?,
         require_exact_nn_len,
@@ -677,7 +802,31 @@ fn cuda_settings(
     })
 }
 
-/// The settings of KataGo 1.18.1's OpenCL backend: `homeDataDir`, `openclTunerFile`,
+/// `openclDeviceToUse` for server thread 0, -1 when it is not set.
+#[cfg(feature = "opencl")]
+fn opencl_device(config: &Config) -> Result<i32, ConfigError> {
+    ["openclDeviceToUseThread0", "openclDeviceToUse"]
+        .into_iter()
+        .find(|k| config.contains(k))
+        .map_or(Ok(-1), |k| config.get_int(k, 0, 1023))
+}
+
+/// [`BackendKind::check_auto_device`] with the config's OpenCL device.
+fn check_auto_device(kind: BackendKind, config: &Config) -> Result<(), StartError> {
+    // Only OpenCL fails for a bad device number, so that the other backends are still tried.
+    #[cfg(feature = "opencl")]
+    let device = if kind == BackendKind::OpenCl {
+        opencl_device(config)?
+    } else {
+        -1
+    };
+    #[cfg(not(feature = "opencl"))]
+    let (device, _) = (-1, config);
+    kind.check_auto_device(device)
+        .map_err(|e| StartError::Model(ModelError(e.0)))
+}
+
+/// The settings of KataGo 1.19.0's OpenCL backend: `homeDataDir`, `openclTunerFile`,
 /// `openclReTunePerBoardSize` and `openclDeviceToUse` (`Setup::initializeNNEvaluators`, for
 /// server thread 0).
 #[cfg(feature = "opencl")]
@@ -685,10 +834,7 @@ fn opencl_settings(
     config: &Config,
     fp16: Option<bool>,
 ) -> Result<crate::nn::opencl::OpenClSettings, ConfigError> {
-    let gpu_idx = ["openclDeviceToUseThread0", "openclDeviceToUse"]
-        .into_iter()
-        .find(|k| config.contains(k))
-        .map_or(Ok(-1), |k| config.get_int(k, 0, 1023))?;
+    let gpu_idx = opencl_device(config)?;
     let retune_per_board_size = if config.contains("openclReTunePerBoardSize") {
         config.get_bool("openclReTunePerBoardSize")?
     } else {
@@ -815,29 +961,37 @@ fn configure_evaluator(
 /// and sizes the batch from the threads (`MaxBatchSizeRequest::fromConcurrency`), makes the net
 /// the size of its game's board (`sgf.xSize`, `sgf.ySize`), and without `requireMaxBoardSize` in
 /// the config requires every board to fill the net (`defaultRequireExactNNLen = true`), which
-/// lets TensorRT and CUDA build the net without the board mask.
+/// lets TensorRT and CUDA build the net without the board mask. A backend that pads every batch
+/// gets the fixed-shape size of `max_threads` (KataGo `computeDesiredBatchSize`), and whether
+/// Metal pads still follows the config's own `nnMaxBatchSize` (KataGo 1.19.0 `metalPadsBatch`).
 fn benchmark_evaluator(
     config: &Config,
-    desc: &ModelDesc,
+    net: &Net,
     board_size: usize,
     backend: BackendKind,
     max_threads: i32,
 ) -> Result<NNEvaluator, StartError> {
     let mut config = config.clone();
-    let batch = 8.max((max_threads.saturating_add(3) / 4).saturating_mul(4));
-    config.apply_override_arg(&format!("nnMaxBatchSize={batch}"))?;
     if !config.contains("requireMaxBoardSize") {
         config.apply_override_arg("requireMaxBoardSize=true")?;
     }
     let nn_len = (board_size, board_size);
     let fp16 = fp16_mode(&config, backend_prefix(backend))?;
-    let evaluator = new_evaluator(
-        desc,
+    let mut evaluator = new_evaluator(
+        net,
         &config,
         nn_len,
         backend,
         (fp16, precision(backend, fp16)),
     )?;
+    // KataGo 1.19.0 `benchmark`, without `-no-timing-warmup`.
+    evaluator.set_warmup_for_timing(true);
+    let batch = if evaluator.batch_policy() == BatchPolicy::FixedShape {
+        fixed_shape_max_batch_size(max_threads)
+    } else {
+        dynamic_max_batch_size(max_threads)
+    };
+    config.apply_override_arg(&format!("nnMaxBatchSize={batch}"))?;
     let mut rand = Rand::from_u64_seed(entropy_seed());
     configure_evaluator(evaluator, &config, &mut rand, max_threads)
 }
@@ -846,8 +1000,9 @@ fn benchmark_evaluator(
 /// in `cpp/program/setup.cpp`: its Eigen backend evaluates on `numEigenThreadsPerModel` server
 /// threads (by default as many as the evaluations expected at once, up to the number of
 /// cores) with a batch size of 2 (1 here, [`CPU_MAX_BATCH_SIZE`]); its GPU backends batch on `numNNServerThreadsPerModel`
-/// threads (1 by default) up to `nnMaxBatchSize` (by default the expected concurrent
-/// evaluations rounded up to a multiple of 4, at least 8).
+/// threads (1 by default, 2 here on the Neural Engine, [`NNEvaluator::default_server_threads`]) up to `nnMaxBatchSize` (by default the expected concurrent
+/// evaluations rounded up to a multiple of 4, at least 8, or for a backend that pads every batch
+/// about half of them, [`fixed_shape_max_batch_size`]).
 fn configure_servers(
     evaluator: &mut NNEvaluator,
     config: &Config,
@@ -862,24 +1017,30 @@ fn configure_servers(
         };
         return evaluator
             .start_servers(to_usize(servers), CPU_MAX_BATCH_SIZE)
-            .map_err(StartError::Thread);
+            .map_err(|e| StartError::Model(e.into()));
     }
-    let threads = if config.contains("numNNServerThreadsPerModel") {
-        config.get_int("numNNServerThreadsPerModel", 1, 1024)?
-    } else {
-        1
-    };
+    let threads =
+        crate::batch_setup::gpu_server_threads(config, evaluator.default_server_threads())?;
     let max_batch_size = if config.contains("nnMaxBatchSize") {
-        config.get_int("nnMaxBatchSize", 1, 65536)?
+        config.get_int("nnMaxBatchSize", 1, MAX_BATCH_SIZE)?
+    } else if evaluator.batch_policy() == BatchPolicy::FixedShape {
+        fixed_shape_max_batch_size(expected_concurrent_evals)
     } else {
-        8.max((expected_concurrent_evals.saturating_add(3) / 4).saturating_mul(4))
-    };
-    evaluator
-        .prepare(to_usize(max_batch_size))
-        .map_err(|e| StartError::Model(e.into()))?;
+        dynamic_max_batch_size(expected_concurrent_evals)
+    }
+    .min(MAX_BATCH_SIZE);
     evaluator
         .start_servers(to_usize(threads), to_usize(max_batch_size))
-        .map_err(StartError::Thread)
+        .map_err(|e| StartError::Model(e.into()))
+}
+
+/// The largest batch the backends' kernels take. KataGo 1.19.0 `Setup::initializeNNEvaluators`.
+const MAX_BATCH_SIZE: i32 = 65535;
+
+/// The batch size of a GPU backend whose batches may be any size: the evaluations expected at
+/// once, rounded up to a multiple of 4, at least 8. KataGo `Setup::initializeNNEvaluator`.
+pub(crate) fn dynamic_max_batch_size(expected_concurrent_evals: i32) -> i32 {
+    8.max((expected_concurrent_evals.saturating_add(3) / 4).saturating_mul(4))
 }
 
 /// The CPU backend's server threads when the config does not say: the expected concurrent
@@ -901,9 +1062,10 @@ pub(crate) fn entropy_seed() -> u64 {
     hasher.finish()
 }
 
-/// Reads the config files and overrides as KataGo 1.18.1 `KataGoCommandLine::getConfig` and
-/// `MainCmds::analysis` do.
-fn read_config(args: &EngineArgs) -> Result<Config, StartError> {
+/// Reads the config files and overrides as KataGo 1.19.0 `KataGoCommandLine::getConfig` and
+/// `MainCmds::analysis` do, with the settings measured for this machine and model between both
+/// (`tuning`, not in KataGo).
+fn read_config(args: &EngineArgs) -> Result<(Config, crate::tuning::Tuning), StartError> {
     let (first, rest) = args
         .configs
         .split_first()
@@ -912,6 +1074,8 @@ fn read_config(args: &EngineArgs) -> Result<Config, StartError> {
     for path in rest {
         config.override_from_file(path)?;
     }
+    let home = tuning_home(args, &config)?;
+    let tuning = crate::tuning::apply_saved(&mut config, &home, &args.model, args.backend)?;
     for overrides in &args.override_configs {
         config.apply_override_arg(overrides)?;
     }
@@ -919,5 +1083,150 @@ fn read_config(args: &EngineArgs) -> Result<Config, StartError> {
     if let Some(dir) = &args.home_data_dir {
         config.set("homeDataDir", &dir.to_string_lossy());
     }
-    Ok(config)
+    Ok((config, tuning))
+}
+
+/// The `homeDataDir` the engine will run with, found before the measured settings are layered
+/// in: [`EngineArgs::home_data_dir`], else the config files' after `-override-config`.
+///
+/// # Errors
+///
+/// An override is not `key=value` pairs.
+fn tuning_home(args: &EngineArgs, files: &Config) -> Result<PathBuf, StartError> {
+    if let Some(dir) = &args.home_data_dir {
+        return Ok(dir.clone());
+    }
+    let mut probe = files.clone();
+    for overrides in &args.override_configs {
+        probe.apply_override_arg(overrides)?;
+    }
+    Ok(home_data_dir(&probe))
+}
+
+/// The backends `benchmark` with `tune: "all"` may compare: the one asked for, or with `auto`
+/// those built in, but for any that stopped the process before, which it might again: also one
+/// this start did not reach, having started on a backend before it in the order.
+fn tunable_backends(
+    asked: BackendKind,
+    trials: Option<&crate::trials::Trials>,
+) -> Vec<BackendKind> {
+    if asked != BackendKind::Auto {
+        return vec![asked];
+    }
+    let stopped = |kind: &BackendKind| {
+        *kind != BackendKind::Cpu && trials.is_some_and(|t| t.stopped(kind.label()).is_some())
+    };
+    BackendKind::auto_order()
+        .into_iter()
+        .filter(|k| !stopped(k))
+        .collect()
+}
+
+/// The backends to try: `args`' alone, or with `auto` its order, with the config's
+/// `nnBackend` (not a KataGo key, written by a measurement that chose it) first.
+///
+/// # Errors
+///
+/// `nnBackend` names no backend built in.
+fn backend_candidates(args: &EngineArgs, config: &Config) -> Result<Vec<BackendKind>, StartError> {
+    if args.backend != BackendKind::Auto {
+        return Ok(vec![args.backend]);
+    }
+    let mut order = BackendKind::auto_order();
+    if let Some(name) = config.get("nnBackend").filter(|n| !n.is_empty()) {
+        let first = BackendKind::from_label(name)
+            .filter(|k| order.contains(k))
+            .ok_or_else(|| {
+                ConfigError::Parse(format!("nnBackend = {name}: not a backend built in"))
+            })?;
+        order.retain(|&k| k != first);
+        order.insert(0, first);
+    }
+    Ok(order)
+}
+
+/// The label of the backend that runs a model whose header alone is at hand.
+const HEADER_BACKEND: &str = "Metal";
+
+/// With a model whose header alone is at hand, Metal alone of `candidates`, where it is among
+/// them: no other backend runs such a net, so trying them after it would only put their
+/// refusal in place of why Metal did not start.
+fn only_metal_for_headers(candidates: Vec<BackendKind>, nets: &[Net]) -> Vec<BackendKind> {
+    let metal = candidates.iter().position(|k| k.label() == HEADER_BACKEND);
+    match metal {
+        Some(i) if nets.iter().any(Net::is_header_only) => vec![candidates[i]],
+        _ => candidates,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_header_alone_is_tried_on_metal_alone() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let model = root.join("reference/model/kata1-b10c128-s1141046784-d204142634.txt.gz");
+        let dir = std::env::temp_dir().join(format!("kosumi-engine-header-{}", std::process::id()));
+        let header = crate::nn::net_header::write_net_header(&model, &dir).unwrap();
+        let nets = |path: &std::path::Path| vec![Net::load(path).unwrap()];
+        // Without Metal among them, the candidates stand, and the last one's refusal is told.
+        let cpu = vec![BackendKind::Cpu];
+        assert_eq!(only_metal_for_headers(cpu.clone(), &nets(&header)), cpu);
+        #[cfg(feature = "metal")]
+        {
+            let all = vec![BackendKind::Metal, BackendKind::Cpu];
+            assert_eq!(
+                only_metal_for_headers(all.clone(), &nets(&header)),
+                [BackendKind::Metal]
+            );
+            // A model file runs anywhere.
+            assert_eq!(only_metal_for_headers(all.clone(), &nets(&model)), all);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn tuning_skips_a_backend_that_stopped_the_process() {
+        let home = std::env::temp_dir().join(format!("kosumi-tunable-{}", std::process::id()));
+        let open = || crate::trials::Trials::open(&home, "libraries".to_owned(), false);
+        let order = BackendKind::auto_order();
+        let trials = open();
+        assert_eq!(tunable_backends(BackendKind::Auto, None), order);
+        assert_eq!(tunable_backends(BackendKind::Auto, Some(&trials)), order);
+        // One that ended its try cleanly, started or not, is measured.
+        trials.begin(order[0].label());
+        trials.end();
+        assert_eq!(tunable_backends(BackendKind::Auto, Some(&open())), order);
+        // One whose try never ended is not, whether or not this start reached it.
+        for &kind in order.iter().filter(|&&k| k != BackendKind::Cpu) {
+            trials.begin(kind.label());
+            let left = tunable_backends(BackendKind::Auto, Some(&open()));
+            assert!(!left.contains(&kind));
+            assert_eq!(left.len(), order.len() - 1);
+            trials.end();
+        }
+        assert_eq!(tunable_backends(BackendKind::Cpu, None), [BackendKind::Cpu]);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn nn_backend_puts_a_measured_backend_first_with_auto() {
+        let candidates = |backend, text: &str| {
+            let args = EngineArgs {
+                backend,
+                ..EngineArgs::default()
+            };
+            backend_candidates(&args, &Config::parse_str(text).unwrap())
+        };
+        let order = BackendKind::auto_order();
+        assert_eq!(candidates(BackendKind::Auto, "").unwrap(), order);
+        let cpu_first = candidates(BackendKind::Auto, "nnBackend = cpu").unwrap();
+        assert_eq!(cpu_first[0], BackendKind::Cpu);
+        assert_eq!(cpu_first.len(), order.len());
+        // A backend asked for by the caller is the only one tried, whatever was measured.
+        let asked = candidates(BackendKind::Cpu, "nnBackend = metal").unwrap();
+        assert_eq!(asked, vec![BackendKind::Cpu]);
+        assert!(candidates(BackendKind::Auto, "nnBackend = abacus").is_err());
+    }
 }

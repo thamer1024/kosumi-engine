@@ -1,4 +1,4 @@
-//! Replays the random games saved by `tools/capture-nninputs.sh` (KataGo 1.18.1's
+//! Replays the random games saved by `tools/capture-nninputs.sh` (KataGo 1.19.0's
 //! `NNInputs::fillRowV7` and `NNInputs::getHash` through `tools/cpp-probe/nninputs_random`)
 //! and compares the net inputs and the cache hash of every position.
 

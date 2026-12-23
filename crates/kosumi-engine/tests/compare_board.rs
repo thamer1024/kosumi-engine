@@ -1,4 +1,4 @@
-//! Replays the random games saved by `tools/capture-board.sh` (KataGo 1.18.1's Board through
+//! Replays the random games saved by `tools/capture-board.sh` (KataGo 1.19.0's Board through
 //! `tools/cpp-probe/board_random`) and compares every position's board analysis.
 
 use std::io::{BufRead, BufReader};

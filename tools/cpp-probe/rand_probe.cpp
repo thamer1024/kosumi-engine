@@ -1,5 +1,5 @@
 // Prints KataGo's Rand::nextUInt(n) draws for a string seed.
-//   build/cpp-probe/rand_probe SEED N COUNT
+//   build/cpp-probe-1.19.0/rand_probe SEED N COUNT
 #include <cstdio>
 #include <cstdlib>
 #include <string>

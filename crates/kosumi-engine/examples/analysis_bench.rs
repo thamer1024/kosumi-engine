@@ -6,13 +6,17 @@
 //! Usage: `cargo run --release --example analysis_bench -- [cpu|auto|wgpu|cuda|tensorrt|metal] [MODEL_FILE] [MAX_VISITS]`
 //! (`auto` tries the backends built in, finding NVIDIA's runtime also in `KOSUMI_NVIDIA_DIR`)
 //! (`useFP16` is left at `auto`, as the app leaves it; the model is b10c128 by default; the
-//! human model is `reference/model/b18c384nbt-humanv0.bin.gz`).
+//! human model is `reference/model/b18c384nbt-humanv0.bin.gz`). `KOSUMI_BENCH_OVERRIDE` adds
+//! config overrides, as `-override-config` does, such as `numNNServerThreadsPerModel=2`.
 
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use kosumi_engine::{BackendKind, Engine, EngineArgs};
+
+/// The environment variable of more config overrides, `key=value` pairs separated by commas.
+const OVERRIDE_ENV: &str = "KOSUMI_BENCH_OVERRIDE";
 
 /// The positions timed: a game of `positions.txt` at these move numbers.
 const POSITIONS: [&str; 6] = ["n8-0", "n8-46", "n8-92", "n8-138", "n8-207", "n8-299"];
@@ -106,10 +110,12 @@ fn main() {
         model,
         human_model: Some(root.join("reference/model/b18c384nbt-humanv0.bin.gz")),
         configs: vec![root.join("tests/data/config/analysis_threads4.cfg")],
-        override_configs: vec![format!(
+        override_configs: std::iter::once(format!(
             "logDir={}",
             root.join("build/katago-logs").display()
-        )],
+        ))
+        .chain(std::env::var(OVERRIDE_ENV))
+        .collect(),
         backend: backend(name),
         nvidia_runtime_dir: std::env::var_os("KOSUMI_NVIDIA_DIR").map(PathBuf::from),
         retry_stopped_backends: std::env::var_os("KOSUMI_RETRY_BACKENDS").is_some(),

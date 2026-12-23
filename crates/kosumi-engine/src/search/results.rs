@@ -393,8 +393,8 @@ impl Search<'_> {
                 sel.values.push(0.0);
             }
         }
-        // The children's utilities for the root player; other moves take their mean.
-        let sign = if self.root_pla == Player::White {
+        // The children's utilities for the player to move at the node; other moves take their mean.
+        let sign = if node.next_pla == Player::White {
             1.0
         } else {
             -1.0
@@ -815,7 +815,8 @@ impl Search<'_> {
         }
     }
 
-    /// The length of a principal variation up to where it would leave the root's phase.
+    /// The length of a principal variation up to and including the move that leaves the root's
+    /// phase.
     /// KataGo `AnalysisData::getPVLenUpToPhaseEnd`.
     fn pv_len_up_to_phase_end(&self, pv: &[Loc]) -> usize {
         let mut board = self.root_board.clone();
@@ -825,7 +826,7 @@ impl Search<'_> {
             hist.make_board_move_assume_legal(&mut board, loc, pla, false);
             pla = pla.opp();
             if hist.encore_phase != self.root_hist.encore_phase {
-                return j;
+                return j + 1;
             }
         }
         pv.len()

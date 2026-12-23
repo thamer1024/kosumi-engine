@@ -10,12 +10,14 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use super::focus::{RootFocus, root_sym_representative_locs};
 use super::mutexpool::MutexPool;
-use super::params::SearchParams;
+use super::params::{INVALID_VISIT_CAP, SearchParams};
 use super::score_value;
-use super::searchnode::{MoreNodeStats, SearchNode, SearchNodeState, free_old_output};
+use super::searchnode::{AtomicF64, MoreNodeStats, SearchNode, SearchNodeState, free_old_output};
 use super::searchnodetable::SearchNodeTable;
 use super::subtree_value_bias::SubtreeValueBiasTable;
+use super::threads::SearchThreads;
 use super::update::LeafValue;
 use crate::core::hash::Hash128;
 use crate::core::rand::Rand;
@@ -86,8 +88,9 @@ pub struct DuringSearchReports<'r> {
     pub first_after: f64,
     /// Seconds after each call before the next.
     pub period: f64,
-    /// Called with the search so far.
-    pub report: &'r mut dyn FnMut(&Search<'_>),
+    /// Called with the search so far, on a thread made for the calls of one search (KataGo
+    /// `AsyncBot`'s `callbackLoopThread`).
+    pub report: &'r mut (dyn FnMut(&Search<'_>) + Send),
 }
 
 impl fmt::Debug for DuringSearchReports<'_> {
@@ -108,6 +111,13 @@ fn report_period(seconds: f64) -> f64 {
         seconds
     }
 }
+
+/// The shortest wait between two looks for the first report. Without it, report times of 0
+/// would keep the reporting thread looking without a pause. KataGo `AsyncBot`'s 0.001.
+const MIN_SECONDS_TO_WAIT_FOR_ROOT_VALUES: f64 = 0.001;
+/// The search time before visits per second is taken as known. KataGo
+/// `Search::computeUpperBoundVisitsLeftDueToTime`.
+const MIN_SECONDS_TO_ESTIMATE_VISITS: f64 = 0.1;
 
 /// What `getAnalysisJson` includes. The analysis request's options.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -194,6 +204,26 @@ struct SearchLoopShared {
     max_playouts: i64,
     max_time: f64,
     has_max_time: bool,
+    /// An estimate of the visits left in `maxTime`, by thread 0.
+    upper_bound_visits_left_due_to_time: AtomicF64,
+}
+
+/// Whether the search threads are done, for the thread that calls the reports. KataGo
+/// `callbackLoopShouldStop` and `callbackLoopWaiting`.
+#[derive(Default)]
+struct SearchDone {
+    done: Mutex<bool>,
+    changed: Condvar,
+}
+
+/// Tells the reports' thread that the search threads are done, when dropped.
+struct SetDoneOnDrop<'a>(&'a SearchDone);
+
+impl Drop for SetDoneOnDrop<'_> {
+    fn drop(&mut self) {
+        *self.0.done.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        self.0.changed.notify_all();
+    }
 }
 
 /// The child chosen to descend to. The outputs of KataGo `Search::selectBestChildToDescend`.
@@ -207,7 +237,8 @@ pub(super) struct Selection {
     pub count_edge_visit: bool,
 }
 
-/// A search of one position. KataGo `Search`. Only the analysis engine's use is supported:
+/// A search, kept between positions as KataGo's analysis threads keep theirs
+/// ([`Search::set_position`]). KataGo `Search`. Only the analysis engine's use is supported:
 /// every search starts from an empty graph.
 #[derive(Debug)]
 pub struct Search<'a> {
@@ -221,6 +252,8 @@ pub struct Search<'a> {
     /// When set, the search stops. KataGo `AsyncBot::shouldStopNow`, read through
     /// `runWholeSearch`'s `shouldStopEarly`.
     stop: Option<Arc<AtomicBool>>,
+    /// Moves to search more at the root. KataGo `Search::rootFocus`.
+    pub(super) root_focus: Option<Arc<RootFocus>>,
     pub(super) root_board: Board,
     pub(super) root_hist: BoardHistory,
     pub(super) root_pla: Player,
@@ -244,10 +277,15 @@ pub struct Search<'a> {
     pub(super) root_safe_area: ColorMap,
     /// Moves left out of the root as duplicates under the root's symmetries.
     pub(super) root_sym_dup_loc: Vec<bool>,
+    /// The location searched at the root for each location. KataGo
+    /// `Search::rootSymRepresentativeLoc`.
+    pub(super) root_sym_representative_loc: Vec<Loc>,
     /// The root's symmetries, always including 0.
     pub(super) root_symmetries: Vec<i32>,
     root_graph_hash: Hash128,
     rand_seed: String,
+    /// The additional search threads, kept between searches. KataGo `Search::threads`.
+    threads: SearchThreads,
 }
 
 // SAFETY: the nodes behind the raw pointers of the table and the root are `Sync`, and the
@@ -281,6 +319,7 @@ impl<'a> Search<'a> {
             human_evaluator: None,
             avoid_move_until_by_loc: [Vec::new(), Vec::new()],
             stop: None,
+            root_focus: None,
             root_board: board.clone(),
             root_hist,
             root_pla: pla,
@@ -296,10 +335,91 @@ impl<'a> Search<'a> {
             old_nn_outputs_to_clean_up: Mutex::new(OldNNOutputs::default()),
             root_safe_area: [Color::Empty; MAX_ARR_SIZE],
             root_sym_dup_loc: vec![false; MAX_ARR_SIZE],
+            root_sym_representative_loc: vec![Loc::NULL; MAX_ARR_SIZE],
             root_symmetries: vec![0],
             root_graph_hash: Hash128::ZERO,
             rand_seed: String::new(),
+            threads: SearchThreads::new(),
         }
+    }
+
+    /// Sets the position to search, with `pla` to move, and forgets the search so far, the
+    /// avoided moves and the root focus. KataGo `Search::setPosition`.
+    pub fn set_position(&mut self, pla: Player, board: &Board, hist: &BoardHistory) {
+        self.clear_search();
+        self.root_pla = pla;
+        self.root_board.clone_from(board);
+        self.root_hist.clone_from(hist);
+        self.apply_history_modes_to_root_history();
+        self.avoid_move_until_by_loc = [Vec::new(), Vec::new()];
+        self.root_focus = None;
+    }
+
+    /// Sets the parameters and forgets the search so far. KataGo `Search::setParams`. The node
+    /// table keeps the shards it was made with, as KataGo's does.
+    pub fn set_params(&mut self, params: SearchParams) {
+        self.clear_search();
+        self.params = params;
+        self.apply_history_modes_to_root_history();
+    }
+
+    /// Sets whether every evaluation computes the ownership map, forgetting the search so far
+    /// when it turns on. KataGo `Search::setAlwaysIncludeOwnerMap`.
+    pub fn set_always_include_owner_map(&mut self, always_include_owner_map: bool) {
+        if !self.always_include_owner_map && always_include_owner_map {
+            self.clear_search();
+        }
+        self.always_include_owner_map = always_include_owner_map;
+    }
+
+    /// Gives the root history the modes the parameters and the model ask for. KataGo
+    /// `Search::applyHistoryModesToRootHistory`.
+    fn apply_history_modes_to_root_history(&mut self) {
+        let modes = resolve_history_modes(&self.params, self.evaluator);
+        if self.root_hist.modes != modes {
+            // The modes change graph hashes and in-tree adjudication: no state can be kept.
+            self.clear_search();
+            self.root_hist.modes = modes;
+        }
+    }
+
+    /// Forgets the search so far, freeing its nodes on the search threads. KataGo
+    /// `Search::clearSearch`.
+    pub fn clear_search(&mut self) {
+        if self.root_node.is_some() {
+            self.delete_all_table_nodes_multithreaded();
+            // The root is not stored in the node table.
+            self.root_node = None;
+        }
+        self.clear_old_nn_outputs();
+        self.search_node_age = 0;
+    }
+
+    /// KataGo `Search::numAdditionalThreadsToUseForTasks`.
+    fn num_additional_threads_to_use_for_tasks(&self) -> usize {
+        usize::try_from(self.params.num_threads - 1).unwrap_or(0)
+    }
+
+    /// Frees every node of the table, each thread a share of the shards. KataGo
+    /// `Search::deleteAllTableNodesMulithreaded`.
+    ///
+    /// Unlike KataGo, the nodes of a search that made few are freed on this thread, from the
+    /// shards they are in, without waking the threads to look at every shard.
+    fn delete_all_table_nodes_multithreaded(&mut self) {
+        if self.node_table.delete_few() {
+            return;
+        }
+        let num_additional = self.num_additional_threads_to_use_for_tasks();
+        self.threads.spawn_if_needed(num_additional);
+        let table = &self.node_table;
+        let num_shards = table.entries.len();
+        let parts = num_additional + 1;
+        self.threads.perform(num_additional, &|thread_idx| {
+            let shards = thread_idx * num_shards / parts..(thread_idx + 1) * num_shards / parts;
+            // SAFETY: the search is borrowed mutably, so nothing reads the nodes, and each
+            // thread has its own shards.
+            unsafe { table.delete_shards(shards) };
+        });
     }
 
     /// Sets the depths before which each player may not play each point, each empty or
@@ -324,6 +444,12 @@ impl<'a> Search<'a> {
     /// `Search::shouldStopNow`, set by `AsyncBot::stopWithoutWait`.
     pub fn set_stop(&mut self, stop: Arc<AtomicBool>) {
         self.stop = Some(stop);
+    }
+
+    /// Gives the search the moves to focus on at the root, which may be set again while it
+    /// runs. KataGo `AsyncBot::setRootFocus`.
+    pub fn set_root_focus(&mut self, focus: Arc<RootFocus>) {
+        self.root_focus = Some(focus);
     }
 
     /// Gives the search the human model's evaluator. KataGo's `humanEval` argument of
@@ -414,9 +540,9 @@ impl<'a> Search<'a> {
 
     /// [`Search::run`], also calling `reports` while searching: `first_after` seconds after
     /// the search begins, then every `period` seconds after each call. A time of 1e7 seconds
-    /// or more, or a negative one, means none. KataGo `AsyncBot::internalSearchThreadLoop`
-    /// and its callback loop, which runs here on the calling thread while the search threads
-    /// run.
+    /// or more, or a negative one, means none. KataGo `AsyncBot::internalSearchThreadLoop`:
+    /// the calling thread is search thread 0, and the reports are called on a thread made for
+    /// this search.
     ///
     /// # Errors
     ///
@@ -439,13 +565,22 @@ impl<'a> Search<'a> {
             max_playouts,
             max_time,
             has_max_time: max_time < 1.0e12,
+            upper_bound_visits_left_due_to_time: AtomicF64::new(
+                self.upper_bound_visits_left_due_to_time(
+                    num_non_playout_visits,
+                    timer.elapsed().as_secs_f64(),
+                    max_time,
+                ),
+            ),
         };
-        let num_threads = usize::try_from(self.params.num_threads.min(cap_threads))
-            .unwrap_or(1)
-            .max(1);
+        // KataGo `Search::performTaskWithThreads`.
+        let num_additional = self
+            .num_additional_threads_to_use_for_tasks()
+            .min(usize::try_from(cap_threads - 1).unwrap_or(0));
+        self.threads
+            .spawn_if_needed(self.num_additional_threads_to_use_for_tasks());
         let this = &*self;
         let error: Mutex<Option<EvalError>> = Mutex::new(None);
-        let search_done = (Mutex::new(false), Condvar::new());
         let run_thread = |thread_idx: usize| {
             let idx = i32::try_from(thread_idx).expect("few threads");
             if let Err(e) = this.search_loop(idx, &shared) {
@@ -458,28 +593,19 @@ impl<'a> Search<'a> {
                     .get_or_insert(e);
             }
         };
-        std::thread::scope(|scope| match reports {
-            None => {
-                for i in 1..num_threads {
-                    scope.spawn(move || run_thread(i));
-                }
-                run_thread(0);
-            }
+        match reports {
+            None => this.threads.perform(num_additional, &run_thread),
             Some(mut reports) => {
-                let threads: Vec<_> = (0..num_threads)
-                    .map(|i| scope.spawn(move || run_thread(i)))
-                    .collect();
-                let done = &search_done;
-                scope.spawn(move || {
-                    for t in threads {
-                        let _ = t.join();
-                    }
-                    *done.0.lock().unwrap_or_else(PoisonError::into_inner) = true;
-                    done.1.notify_all();
+                let search_done = SearchDone::default();
+                std::thread::scope(|scope| {
+                    let done = &search_done;
+                    scope.spawn(move || this.callback_loop(&mut reports, done));
+                    // Also when a search thread panics, so that the reports' thread ends.
+                    let _set_done = SetDoneOnDrop(done);
+                    this.threads.perform(num_additional, &run_thread);
                 });
-                this.callback_loop(&mut reports, &search_done);
             }
-        });
+        }
         if let Some(e) = error.into_inner().unwrap_or_else(PoisonError::into_inner) {
             return Err(e);
         }
@@ -489,15 +615,19 @@ impl<'a> Search<'a> {
             && root.get_nn_output().is_some()
         {
             let mut thread = self.new_thread(0);
-            self.maybe_recompute_existing_nn_output(&mut thread, root, true)?;
+            let recomputed = self.maybe_recompute_existing_nn_output(&mut thread, root, true)?;
             self.transfer_old_nn_outputs(&mut thread);
+            // The next playout through the root would update its stats, but there was none.
+            if recomputed && root.get_children().iterate_and_count_children() > 0 {
+                self.recompute_node_stats(root, &mut thread, 0, true);
+            }
         }
         Ok(())
     }
 
     /// Calls the reports until the search is done. KataGo `AsyncBot`'s `callbackLoop`, from
     /// after `searchBegun`.
-    fn callback_loop(&self, reports: &mut DuringSearchReports<'_>, done: &(Mutex<bool>, Condvar)) {
+    fn callback_loop(&self, reports: &mut DuringSearchReports<'_>, done: &SearchDone) {
         let first_after = report_period(reports.first_after);
         let callback_period = if first_after < 0.0 {
             -1.0
@@ -506,13 +636,13 @@ impl<'a> Search<'a> {
         };
         let mut period_to_wait = first_after;
         let mut got_report_yet = false;
-        let mut lock = done.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut lock = done.done.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
             if period_to_wait < 0.0 {
                 return;
             }
             lock = done
-                .1
+                .changed
                 .wait_timeout_while(lock, Duration::from_secs_f64(period_to_wait), |d| !*d)
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
@@ -531,13 +661,15 @@ impl<'a> Search<'a> {
                     } else {
                         callback_period
                     });
-                    period_to_wait = period_to_wait.min(cap);
+                    period_to_wait = period_to_wait
+                        .min(cap)
+                        .max(MIN_SECONDS_TO_WAIT_FOR_ROOT_VALUES);
                     continue;
                 }
             }
             drop(lock);
             (reports.report)(self);
-            lock = done.0.lock().unwrap_or_else(PoisonError::into_inner);
+            lock = done.done.lock().unwrap_or_else(PoisonError::into_inner);
         }
     }
 
@@ -638,7 +770,24 @@ impl<'a> Search<'a> {
                 shared.should_stop_now.store(true, Ordering::Relaxed);
                 break Ok(());
             }
-            let mut upper_bound_visits_left: f64 = 1e30;
+            // KataGo means to do this 10 times a second, but does it every time, as here.
+            if shared.has_max_time && thread_idx == 0 {
+                shared.upper_bound_visits_left_due_to_time.store(
+                    self.upper_bound_visits_left_due_to_time(
+                        num_playouts + shared.num_non_playout_visits,
+                        time_used,
+                        shared.max_time,
+                    ),
+                    Ordering::Release,
+                );
+            }
+            let mut upper_bound_visits_left = if shared.has_max_time {
+                shared
+                    .upper_bound_visits_left_due_to_time
+                    .load(Ordering::Acquire)
+            } else {
+                1e30
+            };
             upper_bound_visits_left =
                 upper_bound_visits_left.min(shared.max_playouts as f64 - num_playouts as f64);
             upper_bound_visits_left = upper_bound_visits_left.min(
@@ -657,6 +806,23 @@ impl<'a> Search<'a> {
         };
         self.transfer_old_nn_outputs(&mut thread);
         result
+    }
+
+    /// About how many more visits fit in `max_time`, or 1e30 if it is too early to say. KataGo
+    /// `Search::computeUpperBoundVisitsLeftDueToTime`, with no time carried over from an
+    /// earlier search.
+    fn upper_bound_visits_left_due_to_time(
+        &self,
+        root_visits: i64,
+        time_used: f64,
+        max_time: f64,
+    ) -> f64 {
+        if root_visits <= 1 || time_used < MIN_SECONDS_TO_ESTIMATE_VISITS {
+            return 1e30;
+        }
+        let proportion_of_time_left = (max_time - time_used) / time_used;
+        (proportion_of_time_left * root_visits as f64 + f64::from(self.params.num_threads) - 1.0)
+            .ceil()
     }
 
     /// KataGo `Search::runSinglePlayout`.
@@ -680,6 +846,10 @@ impl<'a> Search<'a> {
     /// Prepares the root. KataGo `Search::beginSearch` and `computeRootValues` for a search
     /// from an empty graph (the analysis engine sets the position for every query).
     fn begin_search(&mut self) -> Result<(), EvalError> {
+        // KataGo `Search::applyVisitCapsForSearch`.
+        if !self.params.visit_cap_is_valid() {
+            return Err(EvalError(INVALID_VISIT_CAP.to_owned()));
+        }
         self.clear_old_nn_outputs();
         let multi_stone_suicide = self.root_hist.suicide_legal_for_pass_alive();
         self.root_safe_area =
@@ -709,6 +879,12 @@ impl<'a> Search<'a> {
         } else {
             (vec![false; MAX_ARR_SIZE], vec![0])
         };
+        self.root_sym_representative_loc = root_sym_representative_locs(
+            &self.params,
+            &self.root_board,
+            &self.root_sym_dup_loc,
+            &self.root_symmetries,
+        );
         let mut dummy_thread = self.new_thread(-1);
         self.root_graph_hash = if self.params.use_graph_search {
             graph_hash_from_scratch(
@@ -720,8 +896,9 @@ impl<'a> Search<'a> {
         } else {
             Hash128::ZERO
         };
-        // KataGo `Search::clearSearch` when the position is set: a fresh graph.
-        self.node_table.delete_all();
+        // Every search starts from an empty graph: KataGo's analysis sets the position, which
+        // clears the search, before each.
+        self.clear_search();
         let force_non_terminal = self.root_hist.is_game_finished;
         let mutex_idx = self.create_mutex_idx_for_node(&mut dummy_thread);
         self.root_node = Some(Box::new(SearchNode::new(
@@ -1423,6 +1600,8 @@ impl<'a> Search<'a> {
             }
             let child = Box::into_raw(Box::new(child));
             node_map.insert(child_hash, child);
+            self.node_table
+                .note_filled(u32::try_from(node_table_idx).expect("an index of a shard"));
             return self.node_at(child);
         }
     }
@@ -1632,9 +1811,10 @@ fn add_dirichlet_noise(total_concentration: f64, weight: f64, rand: &mut Rand, p
 }
 
 impl Drop for Search<'_> {
-    /// KataGo `Search::~Search`: the old outputs; the table and the root free the nodes.
+    /// KataGo `Search::~Search`: `clearSearch`, and the threads end when dropped
+    /// (`killThreads`).
     fn drop(&mut self) {
-        self.clear_old_nn_outputs();
+        self.clear_search();
     }
 }
 
@@ -1650,5 +1830,193 @@ mod tests {
         assert_eq!(round_dynamic(-1.0, 8), -1.0);
         assert_eq!(round_dynamic(0.0, 8), 0.0);
         assert_eq!(round_dynamic(1.234_567_891_234e9, 8), 1_234_567_891.0);
+    }
+
+    /// The b10c128 model on the CPU, for 9x9.
+    fn evaluator_9x9() -> NNEvaluator {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let desc = crate::nn::desc::ModelDesc::load(
+            &root.join("reference/model/kata1-b10c128-s1141046784-d204142634.txt.gz"),
+        )
+        .unwrap();
+        NNEvaluator::new(
+            &desc,
+            9,
+            9,
+            crate::nn::backend::BackendKind::Cpu,
+            crate::nn::compute::WeightPrecision::F32,
+        )
+        .unwrap()
+    }
+
+    /// The empty 9x9 board with `pla` to move.
+    fn empty_9x9(pla: Player) -> (Board, BoardHistory) {
+        let board = Board::new(9, 9).unwrap();
+        let rules = crate::game::rules::Rules::parse("japanese").unwrap();
+        let hist = BoardHistory::new(&board, pla, rules, 0, BoardHistoryModes::default());
+        (board, hist)
+    }
+
+    fn params(num_threads: i32, max_visits: i64) -> SearchParams {
+        SearchParams {
+            num_threads,
+            max_visits,
+            ..SearchParams::default()
+        }
+    }
+
+    #[test]
+    fn a_kept_search_answers_as_a_new_one_after_the_position_is_set() {
+        let evaluator = evaluator_9x9();
+        let (board, black_first) = empty_9x9(Player::Black);
+        let (_, white_first) = empty_9x9(Player::White);
+        let answer = |search: &mut Search<'_>| {
+            search.set_rand_seed("seed", 1);
+            search.run().unwrap();
+            search.analysis_json(AnalysisOptions::default()).unwrap()
+        };
+        let p = params(1, 12);
+        let mut new = Search::new(
+            p.clone(),
+            &evaluator,
+            Player::White,
+            &board,
+            &white_first,
+            false,
+        );
+        let expected = answer(&mut new);
+        // Another position, with other parameters, then the same as above.
+        let other = params(1, 5);
+        let mut kept = Search::new(
+            other,
+            &evaluator,
+            Player::Black,
+            &board,
+            &black_first,
+            false,
+        );
+        answer(&mut kept);
+        kept.set_position(Player::White, &board, &white_first);
+        kept.set_always_include_owner_map(false);
+        kept.set_params(p);
+        assert_eq!(answer(&mut kept), expected);
+    }
+
+    #[test]
+    fn clearing_the_search_frees_the_nodes_and_keeps_the_threads() {
+        let evaluator = evaluator_9x9();
+        let (board, hist) = empty_9x9(Player::Black);
+        let mut search = Search::new(
+            params(3, 12),
+            &evaluator,
+            Player::Black,
+            &board,
+            &hist,
+            false,
+        );
+        search.run().unwrap();
+        assert_eq!(search.threads.num_spawned(), 2);
+        let nodes = |search: &Search<'_>| -> usize {
+            let shards = search.node_table.entries.iter();
+            shards.map(|s| s.lock().unwrap().len()).sum()
+        };
+        assert!(nodes(&search) > 0);
+        search.clear_search();
+        assert!(search.root().is_none());
+        assert_eq!(nodes(&search), 0);
+        assert_eq!(search.root_visits(), 0);
+        assert_eq!(search.threads.num_spawned(), 2);
+        // And it searches again.
+        search.run().unwrap();
+        // Threads may each finish a playout past the cap.
+        assert!(search.root_visits() >= 12);
+    }
+
+    /// Clearing a search of a few visits, which frees the nodes from the shards they were
+    /// noted in, leaves no node in the table.
+    #[test]
+    fn clearing_a_short_search_empties_the_table() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let desc = crate::nn::desc::ModelDesc::load(
+            &root.join("reference/model/kata1-b10c128-s1141046784-d204142634.txt.gz"),
+        )
+        .unwrap();
+        let evaluator = NNEvaluator::new(
+            &desc,
+            9,
+            9,
+            crate::nn::backend::BackendKind::Cpu,
+            crate::nn::compute::WeightPrecision::F32,
+        )
+        .unwrap();
+        let params = SearchParams {
+            max_visits: 20,
+            ..SearchParams::default()
+        };
+        let board = Board::new(9, 9).unwrap();
+        let hist = BoardHistory::new(
+            &board,
+            Player::Black,
+            crate::game::rules::Rules::parse("japanese").unwrap(),
+            0,
+            BoardHistoryModes::default(),
+        );
+        let mut search = Search::new(params, &evaluator, Player::Black, &board, &hist, false);
+        let nodes = |search: &Search<'_>| -> usize {
+            let len = |shard: &Mutex<crate::search::searchnodetable::NodeMap>| {
+                shard.lock().unwrap().len()
+            };
+            search.node_table.entries.iter().map(len).sum()
+        };
+        search.run().unwrap();
+        assert!(nodes(&search) > 0);
+        search.clear_search();
+        assert_eq!(nodes(&search), 0);
+        search.run().unwrap();
+        assert_eq!(search.root_visits(), 20);
+    }
+
+    #[test]
+    fn visits_left_are_estimated_from_the_time_used() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let desc = crate::nn::desc::ModelDesc::load(
+            &root.join("reference/model/kata1-b10c128-s1141046784-d204142634.txt.gz"),
+        )
+        .unwrap();
+        let evaluator = NNEvaluator::new(
+            &desc,
+            9,
+            9,
+            crate::nn::backend::BackendKind::Cpu,
+            crate::nn::compute::WeightPrecision::F32,
+        )
+        .unwrap();
+        let params = SearchParams {
+            num_threads: 4,
+            ..SearchParams::default()
+        };
+        let board = Board::new(9, 9).unwrap();
+        let hist = BoardHistory::new(
+            &board,
+            Player::Black,
+            crate::game::rules::Rules::parse("japanese").unwrap(),
+            0,
+            BoardHistoryModes::default(),
+        );
+        let search = Search::new(params, &evaluator, Player::Black, &board, &hist, false);
+        // 100 visits in 0.5 of 2 seconds: 300 more, and those of the 3 other threads.
+        assert_eq!(
+            search.upper_bound_visits_left_due_to_time(100, 0.5, 2.0),
+            303.0
+        );
+        // Too few visits, or too little time, to say.
+        assert_eq!(
+            search.upper_bound_visits_left_due_to_time(1, 0.5, 2.0),
+            1e30
+        );
+        assert_eq!(
+            search.upper_bound_visits_left_due_to_time(100, 0.09, 2.0),
+            1e30
+        );
     }
 }

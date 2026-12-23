@@ -173,6 +173,12 @@ impl SgfMetadata {
         }
     }
 
+    /// Any valid metadata, for the warmup runs of a human model. KataGo 1.19.0
+    /// `SGFMetadata::makeDummyWarmupProfile`.
+    pub(crate) fn dummy_warmup_profile() -> Self {
+        Self::pro(2020, SOURCE_GO4GO)
+    }
+
     /// The metadata for a `humanSLProfile` such as `rank_5k`, `preaz_2d`, `rank_3k_1d` or
     /// `proyear_1990`; uninitialized for an empty name. KataGo `SGFMetadata::getProfile`.
     ///

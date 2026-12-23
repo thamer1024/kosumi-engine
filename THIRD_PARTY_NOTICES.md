@@ -2,8 +2,8 @@
 
 ## KataGo
 
-This project ports code from KataGo v1.18.1 (https://github.com/lightvector/KataGo,
-commit 92ee95c). Ported functions and constants name their source in comments. KataGo's
+This project ports code from KataGo v1.19.0 (https://github.com/lightvector/KataGo,
+commit c246917). Ported functions and constants name their source in comments. KataGo's
 license file follows in full.
 
 The Metal backend (`crates/kosumi-engine/src/nn/metal/`) ports Metal Fused, from the
@@ -53,6 +53,54 @@ repository (https://github.com/lightvector/KataGo):
 I am providing code in the repository to you under an open source license. Because this is my
 personal repository, the license you receive to my code is from me, and not from any of my employers,
 present or past (including Facebook, during part of 2020-2023).```
+
+## KataGo's neural networks
+
+No neural network is included. `tools/coreml-convert/convert.sh` converts KataGo's neural
+networks to Core ML, for running on Apple's Neural Engine (`MF_ENGINE=ane`, DIFFERENCES.md),
+and names each by the network's internal name. The engine has been run with these:
+
+- `b18c384nbt-humanv0.19x19.mlmodelc`, from `b18c384nbt-humanv0.bin.gz`, the "KataGo Human SL
+  Network" (https://katagotraining.org/extra_networks/, first released with KataGo v1.15.0);
+- from the "kata1" run (https://katagotraining.org/networks/):
+  - `b6c96-s175395328-d26788732.19x19.mlmodelc`, from `kata1-b6c96-s175395328-d26788732.txt.gz`;
+  - `b10c128-s1141046784-d204142634.19x19.mlmodelc`, from `kata1-b10c128-s1141046784-d204142634.txt.gz`;
+  - `b15c192-s1672170752-d466197061.19x19.mlmodelc`, from `kata1-b15c192-s1672170752-d466197061.txt.gz`;
+  - `kata1-b18c384nbt-s9996604416-d4316597426.19x19.mlmodelc`, from
+    `kata1-b18c384nbt-s9996604416-d4316597426.bin.gz`;
+  - `b10c384h6nbttflrs.19x19.mlmodelc`, from `kata1-tf2-b10c384-s2941M-d5872M.bin.gz`;
+  - `b10c512h8nbt3tflrs-fson-silu-rsnh-swa.19x19.mlmodelc`, from
+    `kata1-tf3-b10c512-s3203M-d5937M.bin.gz`.
+
+They are converted with KataGo v1.19.0's Core ML converter (`cpp/external/katagocoreml`, by
+Chin-Chang Yang, under the BSD 3-Clause License, which is not part of this repository) through
+`tools/coreml-convert`, for 19×19 nets with the board mask, a batch of one position and fp16
+computation (the converter keeps parts of the transformer nets in fp32), and compiled with
+Apple's `xcrun coremlcompiler`. Converting changes the format and rounds weights to fp16; the
+networks are otherwise as released.
+
+Converted or not, all of them are covered by the KataGo Neural Network License
+(https://katagotraining.org/network_license/), which follows in full.
+
+```
+KataGo Neural Network License
+
+Copyright 2026 David J Wu ("lightvector").
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of the neural net files or training weight files (the "Software"), to deal in the Software without restriction,
+including without limitation the rights to use, copy, modify, merge, publish, distribute,
+sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or
+substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT
+NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
+DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+```
 
 ## nlohmann::json
 

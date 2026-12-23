@@ -5,9 +5,9 @@
 use super::emu::Emu;
 use super::plan::{Options, caps_of};
 use super::{build_program, in_chunks};
-use crate::nn::backend::{Backend, NetInput};
+use crate::nn::backend::NetInput;
 use crate::nn::compute::{Network, WeightPrecision};
-use crate::nn::desc::ModelDesc;
+use crate::nn::desc::{Block, ModelDesc};
 
 /// `reference/model`, or `KOSUMI_MODEL_DIR` where that is missing.
 fn model_dir() -> std::path::PathBuf {
@@ -84,8 +84,36 @@ fn unfused() -> Path {
     }
 }
 
+/// Blocks enough for every kind that the models of nested blocks repeat.
+const SHALLOW_BLOCKS: usize = 3;
+
+/// Cuts the trunk of a large model, whose blocks repeat, so that its test takes seconds.
+pub(super) fn cut_to_shallow(desc: &mut ModelDesc) {
+    let kinds = |blocks: &[Block]| {
+        let mut kinds: Vec<_> = blocks
+            .iter()
+            .map(|b| match b {
+                Block::NestedBottleneck(nb) => {
+                    nb.blocks.iter().map(std::mem::discriminant).collect()
+                }
+                _ => vec![std::mem::discriminant(b)],
+            })
+            .collect::<Vec<_>>()
+            .concat();
+        kinds.dedup();
+        kinds
+    };
+    let all = kinds(&desc.trunk.blocks);
+    desc.trunk.blocks.truncate(SHALLOW_BLOCKS);
+    let kept = kinds(&desc.trunk.blocks);
+    assert!(all.iter().all(|k| kept.contains(k)), "a kind was cut off");
+}
+
 fn compare(model: &str, meta_channels: usize, paths: &[Path], batches: &[&[usize]]) {
-    let desc = ModelDesc::load(&model_dir().join(model)).unwrap();
+    let mut desc = ModelDesc::load(&model_dir().join(model)).unwrap();
+    if desc.trunk.trunk_num_channels > 128 {
+        cut_to_shallow(&mut desc);
+    }
     let cpu = Network::new(&desc, WeightPrecision::F32).unwrap();
     for path in paths {
         let prog = build_program(&desc, (19, 19), (path.caps, 10), &path.opts, &|_| true)
@@ -100,7 +128,7 @@ fn compare(model: &str, meta_channels: usize, paths: &[Path], batches: &[&[usize
                 global: &global,
                 meta: (meta_channels > 0).then_some(meta.as_slice()),
             };
-            let want = Backend::apply(&cpu, &input).unwrap();
+            let want = cpu.apply(&input);
             // Batches of two at most, as a scratch set smaller than the batch would be split.
             let mut emu = Emu::new(&prog, 2);
             let got = in_chunks(&input, 2, |part| prog.apply_on(&mut emu, part)).unwrap();
@@ -247,4 +275,28 @@ fn off_apple_metal_falls_back_to_wgpu() {
             Err(e) => eprintln!("no wgpu GPU, not checked: {e}"),
         }
     }
+}
+
+#[test]
+fn katagos_net_runs_on_the_gpu_by_default() {
+    use super::autoselect::Choice;
+    assert_eq!(super::default_choice(), Choice::Stock);
+}
+
+#[test]
+fn the_neural_engine_runs_by_default_only_a_convolutional_net_compiled_for_it() {
+    use super::prefers_neural_engine;
+    assert!(prefers_neural_engine(false, true));
+    // A transformer stays on the GPU even when compiled for Core ML.
+    assert!(!prefers_neural_engine(true, true));
+    assert!(!prefers_neural_engine(false, false));
+    assert!(!prefers_neural_engine(true, false));
+}
+
+#[test]
+fn metal_use_fused_stands_for_mf_engine_on_and_off() {
+    use super::fused_mode;
+    assert_eq!(fused_mode(Some(true)), "on");
+    assert_eq!(fused_mode(Some(false)), "off");
+    assert_eq!(fused_mode(None), "");
 }

@@ -1,4 +1,4 @@
-//! The layer tests of KataGo 1.18.1 `cpp/tests/testnn.cpp`, with the same inputs and expected
+//! The layer tests of KataGo 1.19.0 `cpp/tests/testnn.cpp`, with the same inputs and expected
 //! values, given there in NCHW.
 
 use super::*;
@@ -105,7 +105,7 @@ fn check_conv(label: &str, desc: &ConvLayerDesc, expected_nchw: &[f32]) {
         )
         .unwrap();
         let mut out = vec![0.0; d.rows() * oc];
-        layer.apply(d, &input, &mut out, false);
+        layer.apply(d, &input, &mut out, Output::Replace);
         assert_approx_eq(label, &out, &nchw_to_nhwc(expected_nchw, 2, oc, 3, 4));
     }
 }
@@ -133,7 +133,7 @@ fn winograd_matches_image_patches() {
         );
         let input: Vec<f32> = (0..d.rows() * ic).map(|i| value(i, 2)).collect();
         let start: Vec<f32> = (0..d.rows() * oc).map(|i| value(i, 3)).collect();
-        let run = |winograd: bool, accumulate: bool| {
+        let run = |winograd: bool, output: Output| {
             let layer = ConvLayer::with(
                 &desc,
                 LayerOptions {
@@ -143,14 +143,14 @@ fn winograd_matches_image_patches() {
             )
             .unwrap();
             let mut out = start.clone();
-            layer.apply(d, &input, &mut out, accumulate);
+            layer.apply(d, &input, &mut out, output);
             out
         };
-        for accumulate in [false, true] {
+        for output in [Output::Replace, Output::Add] {
             assert_approx_eq(
-                &format!("{size}x{size}, accumulate {accumulate}"),
-                &run(true, accumulate),
-                &run(false, accumulate),
+                &format!("{size}x{size}, {output:?}"),
+                &run(true, output),
+                &run(false, output),
             );
         }
     }
@@ -340,31 +340,4 @@ fn global_pooling_residual_block() {
         *e = (*e + bias as f32) * mask_values[i];
     }
     assert_approx_eq("Global pooling residual block", &trunk, &expected);
-}
-
-/// `exp_approx` is within a few ulps of `f32::exp` over its range, and `mish` and `silu`
-/// within 1e-6 (relative, or absolute near 0) of the formulas KataGo writes.
-#[test]
-fn approximate_exp_and_activations_match_the_exact_ones() {
-    let mut worst_exp = 0.0_f64;
-    let (mut worst_mish, mut worst_silu) = (0.0_f32, 0.0_f32);
-    for i in -200_000..=200_000 {
-        #[expect(clippy::cast_precision_loss, reason = "small integers")]
-        let x = i as f32 * 1e-3;
-        if (-87.0..=88.0).contains(&x) {
-            let exact = f64::from(x).exp();
-            worst_exp = worst_exp.max((f64::from(exp_approx(x)) - exact).abs() / exact);
-        }
-        let exact_mish = x * ((x.min(20.0)).exp().ln_1p() + (x.max(20.0) - 20.0)).tanh();
-        worst_mish = worst_mish.max((mish(x) - exact_mish).abs() / exact_mish.abs().max(1.0));
-        let exact_silu = x / ((-x).exp() + 1.0);
-        worst_silu = worst_silu.max((silu(x) - exact_silu).abs() / exact_silu.abs().max(1.0));
-    }
-    assert!(worst_exp < 5e-7, "exp {worst_exp:e}");
-    assert!(worst_mish < 1e-6, "mish {worst_mish:e}");
-    assert!(worst_silu < 1e-6, "silu {worst_silu:e}");
-    assert_eq!(exp_approx(-1000.0), exp_approx(-87.0));
-    assert!(exp_approx(1000.0).is_finite());
-    assert_eq!(mish(1000.0), 1000.0);
-    assert!(mish(-1000.0).abs() < 1e-30);
 }

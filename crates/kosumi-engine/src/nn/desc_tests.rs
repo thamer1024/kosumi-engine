@@ -274,3 +274,125 @@ fn bad_files_give_katago_messages() {
     let e = ModelDesc::read(b"m 99", false).unwrap_err();
     assert!(e.0.contains("requires a newer KataGo version"));
 }
+
+fn reader(data: &[u8], binary_floats: bool) -> Reader<'_> {
+    Reader {
+        data,
+        pos: 0,
+        binary_floats,
+    }
+}
+
+#[test]
+fn subnormal_weights_are_read_as_zero() {
+    let smallest = f32::MIN_POSITIVE;
+    let floats = [1e-40, -1e-45, smallest, -2.5];
+    let expected = [0.0, 0.0, smallest, -2.5];
+    let mut binary = b"@BIN@".to_vec();
+    binary.extend(floats.iter().flat_map(|f| f.to_le_bytes()));
+    assert_eq!(reader(&binary, true).floats(4, "w").unwrap(), expected);
+    let text = floats.map(|f| format!("{f:e}")).join(" ");
+    let read = reader(text.as_bytes(), false).floats(4, "w").unwrap();
+    assert_eq!(read, expected);
+}
+
+#[test]
+fn layers_too_large_are_errors_before_their_weights_are_read() {
+    let conv = |sizes: &str| {
+        let text = format!("c {sizes} 1 1");
+        ConvLayerDesc::read(&mut reader(text.as_bytes(), true)).unwrap_err()
+    };
+    assert_eq!(conv("1025 1 1 1").0, "c: convolution filter size too large");
+    assert_eq!(
+        conv("1 1 1048577 1").0,
+        "c: number of in or out channels too large"
+    );
+    assert_eq!(conv("3 3 65536 65536").0, "c: too many convolution weights");
+    // The largest allowed is only short of its weights.
+    assert!(conv("1023 1023 1 1").0.contains("could not read float"));
+    let matmul = |sizes: &str| {
+        let text = format!("m {sizes}");
+        MatMulLayerDesc::read(&mut reader(text.as_bytes(), true)).unwrap_err()
+    };
+    assert_eq!(
+        matmul("1 1048577").0,
+        "m: number of in or out channels too large"
+    );
+    assert_eq!(matmul("65536 32768").0, "m: too many matmul weights");
+    assert!(matmul("65536 32767").0.contains("could not read float"));
+}
+
+/// A matmul layer of ones, as text.
+fn matmul_text(inputs: usize, outputs: usize) -> String {
+    format!("m {inputs} {outputs} {}", "1 ".repeat(inputs * outputs))
+}
+
+/// A norm of ones, as text.
+fn norm_text(channels: usize) -> String {
+    format!("n {channels} 0.001 {}", "1 ".repeat(channels))
+}
+
+#[test]
+fn attention_layers_must_have_the_trunks_channels() {
+    let read = |heads: usize, [norm, q, k, v, out]: [usize; 5]| {
+        let layers = [
+            norm_text(norm),
+            matmul_text(q, 2),
+            matmul_text(k, 2),
+            matmul_text(v, 2),
+            matmul_text(2, out),
+        ];
+        let text = format!("a {heads} 1 2 2 0 0 {}", layers.join(" "));
+        TransformerAttentionDesc::read(&mut reader(text.as_bytes(), false)).map_err(|e| e.0)
+    };
+    assert!(read(1, [4; 5]).is_ok());
+    for (channels, error) in [
+        ([3, 4, 4, 4, 4], "preLN.numChannels (3)"),
+        ([4, 4, 3, 4, 4], "kProj.inChannels (3)"),
+        ([4, 4, 4, 3, 4], "vProj.inChannels (3)"),
+        ([4, 4, 4, 4, 3], "outProj.outChannels (3)"),
+    ] {
+        let expected = format!("a: {error} != qProj.inChannels (4)");
+        assert_eq!(read(1, channels).unwrap_err(), expected);
+    }
+    assert_eq!(
+        read(4097, [4; 5]).unwrap_err(),
+        "a: transformer attention head count or head dim too large"
+    );
+}
+
+#[test]
+fn a_feed_forward_norm_must_have_the_blocks_channels() {
+    let read = |norm: usize| {
+        let text = format!(
+            "f 4 2 0 {} {} {}",
+            norm_text(norm),
+            matmul_text(4, 2),
+            matmul_text(2, 4)
+        );
+        TransformerFfnDesc::read(&mut reader(text.as_bytes(), false)).map_err(|e| e.0)
+    };
+    assert!(read(4).is_ok());
+    assert_eq!(
+        read(3).unwrap_err(),
+        "f: preLN.numChannels (3) != numChannels (4)"
+    );
+}
+
+#[test]
+fn the_hash_is_of_the_bytes_whether_or_not_the_work_succeeds() {
+    // FIPS 180-4's example for "abc".
+    const ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    let (done, sha256) = with_sha256(b"abc", || 7);
+    assert_eq!((done, sha256.as_str()), (7, ABC));
+    let (failed, sha256) = with_sha256(b"abc", || Err::<(), _>("broken"));
+    assert_eq!((failed, sha256.as_str()), (Err("broken"), ABC));
+}
+
+#[test]
+fn a_loaded_model_has_the_hash_of_its_file() {
+    let path = repo_root().join("reference/model/kata1-b10c128-s1141046784-d204142634.txt.gz");
+    let model = ModelDesc::load(&path).unwrap();
+    let (_, expected) = with_sha256(&std::fs::read(path).unwrap(), || ());
+    assert_eq!(model.sha256, expected);
+}

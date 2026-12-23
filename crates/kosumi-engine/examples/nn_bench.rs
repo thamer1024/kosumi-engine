@@ -79,7 +79,6 @@ fn main() {
         // As the engine does for a GPU: one server thread, batches as large as KataGo's
         // benchmark takes for this many search threads.
         let max_batch = usize::try_from(threads.next_multiple_of(4).max(8)).expect("threads");
-        eval.prepare(max_batch).expect("prepare");
         eval.start_servers(servers, max_batch).expect("servers");
     }
     println!("{mode}: device {}", eval.device());

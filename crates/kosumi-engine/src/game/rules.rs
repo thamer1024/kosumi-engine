@@ -1,4 +1,4 @@
-//! Rule sets. KataGo 1.18.1 `cpp/game/rules.h` and `rules.cpp`.
+//! Rule sets. KataGo 1.19.0 `cpp/game/rules.h` and `rules.cpp`.
 
 use std::fmt;
 
@@ -521,7 +521,7 @@ fn apply_unspecified_defaults(rules: &mut Rules, tax_specified: bool, komi_speci
     }
 }
 
-/// KataGo 1.18.1 `cpp/game/rules.cpp` `parseRulesHelper`.
+/// KataGo 1.19.0 `cpp/game/rules.cpp` `parseRulesHelper`.
 fn parse_rules_helper(s_orig: &str, allow_komi: bool) -> Result<Rules, RulesError> {
     let lowercased = crate::config::trim(s_orig).to_ascii_lowercase();
     if let Some(rules) = named_rules(&lowercased) {
@@ -614,8 +614,12 @@ fn parse_short_rules(s_orig: &str, allow_komi: bool) -> Result<Rules, RulesError
                 .find(|c: char| c.is_ascii_alphabetic() || " \t\r\n\u{b}\u{c}".contains(c))
                 .unwrap_or(s.len());
             let komi: f32 = parse_float(&s[..end]).ok_or_else(could_not)?;
-            if !komi.is_finite() || !(-1e5..=1e5).contains(&komi) {
-                return Err(could_not());
+            if !(MIN_USER_KOMI..=MAX_USER_KOMI).contains(&komi)
+                || !Rules::komi_is_int_or_half_int(komi)
+            {
+                return Err(RulesError(format!(
+                    "Komi value is not a half-integer or is too extreme in rules: {s_orig}"
+                )));
             }
             rules.komi = komi;
             komi_specified = true;

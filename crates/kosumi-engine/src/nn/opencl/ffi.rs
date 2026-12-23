@@ -51,6 +51,7 @@ pub(crate) const CL_DEVICE_TYPE_GPU: ClBitfield = 1 << 2;
 pub(crate) const CL_DEVICE_TYPE_ACCELERATOR: ClBitfield = 1 << 3;
 
 pub(crate) const CL_DEVICE_TYPE: ClUint = 0x1000;
+pub(crate) const CL_DEVICE_VENDOR_ID: ClUint = 0x1001;
 pub(crate) const CL_DEVICE_NAME: ClUint = 0x102B;
 pub(crate) const CL_DEVICE_VENDOR: ClUint = 0x102C;
 pub(crate) const CL_DEVICE_VERSION: ClUint = 0x102F;
@@ -139,6 +140,17 @@ pub(crate) struct Api {
     pub clCreateBuffer:
         unsafe extern "C" fn(ClContext, ClBitfield, usize, *mut c_void, *mut ClInt) -> ClMem,
     pub clReleaseMemObject: unsafe extern "C" fn(ClMem) -> ClInt,
+    pub clEnqueueFillBuffer: unsafe extern "C" fn(
+        ClCommandQueue,
+        ClMem,
+        *const c_void,
+        usize,
+        usize,
+        usize,
+        ClUint,
+        *const ClEvent,
+        *mut ClEvent,
+    ) -> ClInt,
     pub clEnqueueReadBuffer: unsafe extern "C" fn(
         ClCommandQueue,
         ClMem,
@@ -227,6 +239,7 @@ impl Api {
             clEnqueueNDRangeKernel: sym!(clEnqueueNDRangeKernel),
             clCreateBuffer: sym!(clCreateBuffer),
             clReleaseMemObject: sym!(clReleaseMemObject),
+            clEnqueueFillBuffer: sym!(clEnqueueFillBuffer),
             clEnqueueReadBuffer: sym!(clEnqueueReadBuffer),
             clEnqueueWriteBuffer: sym!(clEnqueueWriteBuffer),
             clFinish: sym!(clFinish),

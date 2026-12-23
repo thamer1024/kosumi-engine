@@ -9,6 +9,9 @@ use std::collections::VecDeque;
 use std::io::{self, Write};
 use std::sync::{Mutex, PoisonError};
 
+#[cfg(any(feature = "opencl", test))]
+use crate::nn::backend::LogSink;
+
 /// At most this many messages wait; older ones are dropped first, so that a caller that never
 /// takes them does not grow memory.
 const MAX_WAITING: usize = 1000;
@@ -34,12 +37,23 @@ pub fn take_messages() -> Vec<String> {
     waiting.drain(..).collect()
 }
 
-/// A writer whose lines become messages, for code that writes to a stream as KataGo's does.
+/// A writer that gives its lines to a backend's log, for code that writes to a stream as KataGo's does.
 /// A last line without its end is kept when the writer is dropped.
 #[cfg(any(feature = "opencl", test))]
-#[derive(Debug, Default)]
 pub(crate) struct LineWriter {
+    log: LogSink,
     pending: Vec<u8>,
+}
+
+#[cfg(any(feature = "opencl", test))]
+impl LineWriter {
+    /// A writer to `log`.
+    pub(crate) fn new(log: LogSink) -> Self {
+        Self {
+            log,
+            pending: Vec::new(),
+        }
+    }
 }
 
 #[cfg(any(feature = "opencl", test))]
@@ -48,7 +62,7 @@ impl Write for LineWriter {
         self.pending.extend_from_slice(buf);
         while let Some(end) = self.pending.iter().position(|&b| b == b'\n') {
             let line: Vec<u8> = self.pending.drain(..=end).collect();
-            note(String::from_utf8_lossy(&line[..end]).trim_end_matches('\r'));
+            (self.log)(String::from_utf8_lossy(&line[..end]).trim_end_matches('\r'));
         }
         Ok(buf.len())
     }
@@ -62,7 +76,7 @@ impl Write for LineWriter {
 impl Drop for LineWriter {
     fn drop(&mut self) {
         if !self.pending.is_empty() {
-            note(String::from_utf8_lossy(&self.pending));
+            (self.log)(&String::from_utf8_lossy(&self.pending));
         }
     }
 }
@@ -88,7 +102,7 @@ mod tests {
     fn lines_wait_in_order_and_the_oldest_go_first() {
         let _ = take_messages();
         {
-            let mut w = LineWriter::default();
+            let mut w = LineWriter::new(std::sync::Arc::new(|line| note(line)));
             write!(w, "a\r\nb").unwrap();
             writeln!(w, "c").unwrap();
             write!(w, "d").unwrap();

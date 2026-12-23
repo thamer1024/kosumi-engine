@@ -1,5 +1,5 @@
 //! Hashes that identify a position with what can still happen from it, for sharing search
-//! nodes between move orders. KataGo 1.18.1 `cpp/game/graphhash.cpp`.
+//! nodes between move orders. KataGo 1.19.0 `cpp/game/graphhash.cpp`.
 
 use super::board::{Loc, Player};
 use super::history::BoardHistory;

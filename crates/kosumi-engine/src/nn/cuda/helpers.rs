@@ -1,4 +1,4 @@
-//! The host functions that launch KataGo's CUDA kernels: KataGo 1.18.1
+//! The host functions that launch KataGo's CUDA kernels: KataGo 1.19.0
 //! `cpp/neuralnet/cudaandrocmhelpers.inc` (the `customCuda*` functions) and the launchers of
 //! `cudaflashmma.cuh`, the CUDA path only.
 //!
@@ -13,34 +13,49 @@ use cudarc::driver::{CudaStream, LaunchConfig, PushKernelArg};
 use super::kernels::Kernels;
 use crate::nn::backend::BackendError;
 use crate::nn::backend::err;
+use crate::nn::tensor_limits::MAX_ELEMENTS_INT32_INDEXED;
 
 /// A device address, as KataGo's `float*` and `half*`. 0 is `NULL`.
 pub(crate) type DevPtr = u64;
 
-/// KataGo 1.18.1 `cpp/neuralnet/activations.h`.
+/// KataGo 1.19.0 `cpp/neuralnet/activations.h`.
 pub(crate) const ACTIVATION_IDENTITY: i32 = 0;
-/// KataGo 1.18.1 `cpp/neuralnet/activations.h`.
+/// KataGo 1.19.0 `cpp/neuralnet/activations.h`.
 pub(crate) const ACTIVATION_RELU: i32 = 1;
-/// KataGo 1.18.1 `cpp/neuralnet/activations.h`.
+/// KataGo 1.19.0 `cpp/neuralnet/activations.h`.
 pub(crate) const ACTIVATION_MISH: i32 = 2;
-/// KataGo 1.18.1 `cpp/neuralnet/activations.h`.
+/// KataGo 1.19.0 `cpp/neuralnet/activations.h`.
 pub(crate) const ACTIVATION_SILU: i32 = 3;
-/// KataGo 1.18.1 `cpp/neuralnet/activations.h`.
+/// KataGo 1.19.0 `cpp/neuralnet/activations.h`.
 pub(crate) const ACTIVATION_MISH_SCALE8: i32 = 12;
 
-/// KataGo 1.18.1 `cudaandrocmhelpers.inc` `targetNumThreads`.
+/// KataGo 1.19.0 `cudaandrocmhelpers.inc` `targetNumThreads`.
 const TARGET_NUM_THREADS: i32 = 512;
-/// KataGo 1.18.1 `cudaandrocmhelpers.inc` `gpuWarpBlockMultiple`, CUDA's value.
+/// KataGo 1.19.0 `cudaandrocmhelpers.inc` `gpuWarpBlockMultiple`, CUDA's value.
 const GPU_WARP_BLOCK_MULTIPLE: i32 = 32;
-/// KataGo 1.18.1 `cudaandrocmhelpers.inc` `SPATIAL_RMSNORM_BLOCKS_PER_BATCH`.
+/// KataGo 1.19.0 `cudaandrocmhelpers.inc` `SPATIAL_RMSNORM_BLOCKS_PER_BATCH`.
 const SPATIAL_RMSNORM_BLOCKS_PER_BATCH: i32 = 8;
-/// KataGo 1.18.1 `cudaandrocmhelpers.h` `CUDA_SPATIAL_RMSNORM_SUMSQ_STRIDE`, the floats per
+/// KataGo 1.19.0 `cudaandrocmhelpers.h` `CUDA_SPATIAL_RMSNORM_SUMSQ_STRIDE`, the floats per
 /// batch element of the sum-of-squares buffer of the spatial RMS norm.
 pub(crate) const CUDA_SPATIAL_RMSNORM_SUMSQ_STRIDE: i32 = SPATIAL_RMSNORM_BLOCKS_PER_BATCH + 1;
-/// KataGo 1.18.1 `cudaflashmma.cuh` `FMMA_BLOCK_Q`.
+/// KataGo 1.19.0 `cudaflashmma.cuh` `FMMA_BLOCK_Q`.
 const FMMA_BLOCK_Q: i32 = 64;
-/// KataGo 1.18.1 `cudaflashmma.cuh` `FMMA_NWARPS`.
+/// KataGo 1.19.0 `cudaflashmma.cuh` `FMMA_NWARPS`.
 const FMMA_NWARPS: i32 = 4;
+
+/// The threads of a block of KataGo 1.19.0's vectorized kernels (`nThreads` in
+/// `sharedApplyCScaleBiasNHWC` and `customCudaApplyRoPEQKLearnableRecompute`).
+const VEC_KERNEL_THREADS: i32 = 256;
+/// The most blocks in one dimension of a grid, CUDA's limit as KataGo checks it.
+const GRID_LIMIT: i32 = 65535;
+/// KataGo 1.19.0 `useVec8ForCScaleBias`: the values per multiprocessor from which the vectorized
+/// kernel is as fast for Mish.
+const VEC8_MISH_MIN_ELEMENTS_PER_SM: i64 = 6000;
+/// KataGo 1.19.0 `useVec8ForCScaleBias`: as [`VEC8_MISH_MIN_ELEMENTS_PER_SM`] for a GPU whose
+/// multiprocessors are not known.
+const VEC8_MISH_MIN_ELEMENTS: i64 = 800_000;
+/// KataGo 1.19.0 `customCudaRMSNormGammaBetaNHWC` `warpsPerBlock`.
+const RMS_NORM_WARPS_PER_BLOCK: i32 = 8;
 
 /// One argument of a kernel, as the kernel declares it.
 #[derive(Clone, Copy)]
@@ -53,6 +68,11 @@ enum Arg {
     F(f32),
 }
 use Arg::{F, I, P};
+
+/// The blocks of `per_block` each that cover `total`.
+fn threads_to_blocks(total: i32, per_block: i32) -> i32 {
+    (total + per_block - 1) / per_block
+}
 
 /// Grid or block dimensions, KataGo's `dim3`.
 fn dim3(x: i32, y: i32, z: i32) -> (u32, u32, u32) {
@@ -95,10 +115,10 @@ fn pick<'a>(half: bool, float_name: &'a str, half_name: &'a str) -> &'a str {
     if half { half_name } else { float_name }
 }
 
-/// KataGo 1.18.1 `cudaandrocmhelpers.inc` `checkBufferIndexFitsInt`.
+/// KataGo 1.19.0 `cudaandrocmhelpers.inc` `checkBufferIndexFitsInt`.
 fn check_buffer_index_fits_int(a: i64, b: i64, c: i64, what: &str) -> Result<(), BackendError> {
     let total = a * b * c;
-    if total >= i64::from(i32::MAX) {
+    if total > MAX_ELEMENTS_INT32_INDEXED {
         return Err(err(format!(
             "{what}: total element count {total} exceeds the 32-bit index limit used by this kernel"
         )));
@@ -106,7 +126,7 @@ fn check_buffer_index_fits_int(a: i64, b: i64, c: i64, what: &str) -> Result<(),
     Ok(())
 }
 
-/// KataGo 1.18.1 `cudaandrocmhelpers.inc` `splitThreadsAcrossDim01`: (threads0, blocks0,
+/// KataGo 1.19.0 `cudaandrocmhelpers.inc` `splitThreadsAcrossDim01`: (threads0, blocks0,
 /// threads1, blocks1).
 fn split_threads_across_dim01(dim0: i32, dim1: i32) -> (i32, i32, i32, i32) {
     if dim0 > TARGET_NUM_THREADS {
@@ -140,7 +160,7 @@ fn activation_part(activation: i32, what: &str) -> Result<&'static str, BackendE
     }
 }
 
-/// KataGo 1.18.1 `customCudaChannelConcat`.
+/// KataGo 1.19.0 `customCudaChannelConcat`.
 #[expect(clippy::too_many_arguments, reason = "KataGo's arguments")]
 #[cfg_attr(
     not(test),
@@ -195,7 +215,7 @@ pub(crate) fn channel_concat(
     )
 }
 
-/// KataGo 1.18.1 `customCudaChannel0ExtractNHWC`.
+/// KataGo 1.19.0 `customCudaChannel0ExtractNHWC`.
 #[expect(clippy::too_many_arguments, reason = "KataGo's arguments")]
 pub(crate) fn channel0_extract_nhwc(
     k: &Kernels,
@@ -226,7 +246,7 @@ pub(crate) fn channel0_extract_nhwc(
     )
 }
 
-/// KataGo 1.18.1 `customCudaChannel0ExtractNCHW`.
+/// KataGo 1.19.0 `customCudaChannel0ExtractNCHW`.
 #[expect(clippy::too_many_arguments, reason = "KataGo's arguments")]
 pub(crate) fn channel0_extract_nchw(
     k: &Kernels,
@@ -306,7 +326,7 @@ fn gpool_shared_mem_elts(threads: i32) -> i32 {
 /// The size of a `float`, for shared memory sizes.
 const FLOAT_BYTES: i32 = 4;
 
-/// KataGo 1.18.1 `customCudaPoolRowsSumNCHW`.
+/// KataGo 1.19.0 `customCudaPoolRowsSumNCHW`.
 #[expect(clippy::too_many_arguments, reason = "KataGo's arguments")]
 pub(crate) fn pool_rows_sum_nchw(
     k: &Kernels,
@@ -326,7 +346,7 @@ pub(crate) fn pool_rows_sum_nchw(
     launch(k, s, "sumChannelsNCHWKernel", grid, block, shared, &args)
 }
 
-/// KataGo 1.18.1 `customCudaValueHeadPoolNCHW`.
+/// KataGo 1.19.0 `customCudaValueHeadPoolNCHW`.
 #[expect(clippy::too_many_arguments, reason = "KataGo's arguments")]
 pub(crate) fn value_head_pool_nchw(
     k: &Kernels,
@@ -354,7 +374,7 @@ pub(crate) fn value_head_pool_nchw(
     )
 }
 
-/// KataGo 1.18.1 `customCudaPoolRowsGPoolNCHW`. `mask` 0 is KataGo's `NULL`.
+/// KataGo 1.19.0 `customCudaPoolRowsGPoolNCHW`. `mask` 0 is KataGo's `NULL`.
 #[expect(clippy::too_many_arguments, reason = "KataGo's arguments")]
 pub(crate) fn pool_rows_gpool_nchw(
     k: &Kernels,
@@ -393,7 +413,7 @@ pub(crate) fn pool_rows_gpool_nchw(
     }
 }
 
-/// KataGo 1.18.1 `customCudaPoolRowsSumNHWC`.
+/// KataGo 1.19.0 `customCudaPoolRowsSumNHWC`.
 #[expect(clippy::too_many_arguments, reason = "KataGo's arguments")]
 #[expect(
     dead_code,
@@ -417,7 +437,7 @@ pub(crate) fn pool_rows_sum_nhwc(
     launch(k, s, "sumChannelsNHWCKernel", grid, block, shared, &args)
 }
 
-/// KataGo 1.18.1 `customCudaValueHeadPoolNHWC`.
+/// KataGo 1.19.0 `customCudaValueHeadPoolNHWC`.
 #[expect(clippy::too_many_arguments, reason = "KataGo's arguments")]
 pub(crate) fn value_head_pool_nhwc(
     k: &Kernels,
@@ -445,7 +465,7 @@ pub(crate) fn value_head_pool_nhwc(
     )
 }
 
-/// KataGo 1.18.1 `customCudaPoolRowsGPoolNHWC`. `mask` 0 is KataGo's `NULL`.
+/// KataGo 1.19.0 `customCudaPoolRowsGPoolNHWC`. `mask` 0 is KataGo's `NULL`.
 #[expect(clippy::too_many_arguments, reason = "KataGo's arguments")]
 pub(crate) fn pool_rows_gpool_nhwc(
     k: &Kernels,
@@ -503,7 +523,7 @@ fn launch_1d(
     )
 }
 
-/// KataGo 1.18.1 `customCudaCopyToHalf`.
+/// KataGo 1.19.0 `customCudaCopyToHalf`.
 pub(crate) fn copy_to_half(
     k: &Kernels,
     s: &CudaStream,
@@ -514,7 +534,7 @@ pub(crate) fn copy_to_half(
     launch_1d(k, s, "copyToHalfKernel", n, &[P(input), P(out), I(n)])
 }
 
-/// KataGo 1.18.1 `customCudaCopyFromHalf`.
+/// KataGo 1.19.0 `customCudaCopyFromHalf`.
 pub(crate) fn copy_from_half(
     k: &Kernels,
     s: &CudaStream,
@@ -525,7 +545,7 @@ pub(crate) fn copy_from_half(
     launch_1d(k, s, "copyFromHalfKernel", n, &[P(input), P(out), I(n)])
 }
 
-/// KataGo 1.18.1 `customCudaAddTensorInplace`.
+/// KataGo 1.19.0 `customCudaAddTensorInplace`.
 #[expect(
     dead_code,
     reason = "used only by KataGo's MIOpen (HIP) convolution path"
@@ -542,7 +562,7 @@ pub(crate) fn add_tensor_inplace(
     launch_1d(k, s, name, n, &[P(buf), P(biases), I(n)])
 }
 
-/// KataGo 1.18.1 `customCudaAddCBiasInplaceNC` (`sharedAddCBiasInplaceNC`).
+/// KataGo 1.19.0 `customCudaAddCBiasInplaceNC` (`sharedAddCBiasInplaceNC`).
 #[expect(clippy::too_many_arguments, reason = "KataGo's arguments")]
 pub(crate) fn add_c_bias_inplace_nc(
     k: &Kernels,
@@ -577,7 +597,7 @@ pub(crate) fn add_c_bias_inplace_nc(
     )
 }
 
-/// KataGo 1.18.1 `customCudaAddNCBiasInplaceNCHW` (`sharedAddNCBiasInplaceNCHW`).
+/// KataGo 1.19.0 `customCudaAddNCBiasInplaceNCHW` (`sharedAddNCBiasInplaceNCHW`).
 #[expect(clippy::too_many_arguments, reason = "KataGo's arguments")]
 pub(crate) fn add_nc_bias_inplace_nchw(
     k: &Kernels,
@@ -611,7 +631,7 @@ pub(crate) fn add_nc_bias_inplace_nchw(
     )
 }
 
-/// KataGo 1.18.1 `customCudaAddNCBiasInplaceNHWC` (`sharedAddNCBiasInplaceNHWC`).
+/// KataGo 1.19.0 `customCudaAddNCBiasInplaceNHWC` (`sharedAddNCBiasInplaceNHWC`).
 #[expect(clippy::too_many_arguments, reason = "KataGo's arguments")]
 pub(crate) fn add_nc_bias_inplace_nhwc(
     k: &Kernels,
@@ -687,7 +707,7 @@ fn c_scale_bias_args(b: ScaleBiasBufs, size0: i32, size1: i32) -> Vec<Arg> {
     args
 }
 
-/// KataGo 1.18.1 `customCudaApplyCScaleBiasNCHW` (`sharedApplyCScaleBiasNCHW`).
+/// KataGo 1.19.0 `customCudaApplyCScaleBiasNCHW` (`sharedApplyCScaleBiasNCHW`).
 #[expect(clippy::too_many_arguments, reason = "KataGo's arguments")]
 pub(crate) fn apply_c_scale_bias_nchw(
     k: &Kernels,
@@ -709,7 +729,7 @@ pub(crate) fn apply_c_scale_bias_nchw(
     launch(k, s, &name, grid, block, 0, &c_scale_bias_args(b, c, xy))
 }
 
-/// KataGo 1.18.1 `customCudaApplyCScaleBiasNHWC` (`sharedApplyCScaleBiasNHWC`).
+/// KataGo 1.19.0 `customCudaApplyCScaleBiasNHWC` (`sharedApplyCScaleBiasNHWC`).
 #[expect(clippy::too_many_arguments, reason = "KataGo's arguments")]
 pub(crate) fn apply_c_scale_bias_nhwc(
     k: &Kernels,
@@ -725,10 +745,51 @@ pub(crate) fn apply_c_scale_bias_nhwc(
     check_grid_limit(n, &format!("{what}: nSize"))?;
     check_grid_limit(xy, &format!("{what}: xySize"))?;
     check_buffer_index_fits_int(i64::from(n), i64::from(xy), i64::from(c), what)?;
+    let total = n * xy * c;
+    if half
+        && c % 8 == 0
+        && (b.input | b.out | b.scale | b.biases) & 15 == 0
+        && use_vec8_for_c_scale_bias(k.num_sms(), activation, i64::from(total))
+    {
+        activation_part(activation, what)?;
+        let name = format!(
+            "applyCScaleBiasNHWCHalfVec8Kernel<{activation}, {}>",
+            b.mask != 0
+        );
+        let total_vec8 = total / 8;
+        let blocks = threads_to_blocks(total_vec8, VEC_KERNEL_THREADS).min(GRID_LIMIT);
+        // Unlike the scalar kernels, this one takes a null mask when there is none.
+        let args = [
+            P(b.input),
+            P(b.out),
+            P(b.scale),
+            P(b.biases),
+            P(b.mask),
+            I(c),
+            I(total_vec8),
+        ];
+        let block = dim3(VEC_KERNEL_THREADS, 1, 1);
+        return launch(k, s, &name, dim3(blocks, 1, 1), block, 0, &args);
+    }
     let (c_threads, c_blocks, s_threads, s_blocks) = split_threads_across_dim01(c, xy);
     let name = c_scale_bias_name("NHWC", activation, b.mask != 0, half)?;
     let (grid, block) = (dim3(c_blocks, s_blocks, n), dim3(c_threads, s_threads, 1));
     launch(k, s, &name, grid, block, 0, &c_scale_bias_args(b, xy, c))
+}
+
+/// KataGo 1.19.0 `useVec8ForCScaleBias`: whether a call over `total_elements` values uses
+/// `applyCScaleBiasNHWCHalfVec8Kernel`, which computes 8 values on each thread. A small call of
+/// the expensive Mish would leave much of a large GPU idle.
+fn use_vec8_for_c_scale_bias(num_sms: i32, activation: i32, total_elements: i64) -> bool {
+    if activation != ACTIVATION_MISH && activation != ACTIVATION_MISH_SCALE8 {
+        return true;
+    }
+    let min_elements = if num_sms > 0 {
+        VEC8_MISH_MIN_ELEMENTS_PER_SM * i64::from(num_sms)
+    } else {
+        VEC8_MISH_MIN_ELEMENTS
+    };
+    total_elements >= min_elements
 }
 
 /// The shape of a RoPE launch: KataGo's `batchSize`, `seqLen`, heads, `qHeadDim` and
@@ -762,7 +823,7 @@ fn rope_threads(sh: RopeShape, what: &str, heads_name: &str) -> Result<i32, Back
     Ok((total_hp + 31) / 32 * 32)
 }
 
-/// KataGo 1.18.1 `customCudaApplyRoPE`.
+/// KataGo 1.19.0 `customCudaApplyRoPE`.
 #[expect(clippy::too_many_arguments, reason = "KataGo's arguments")]
 pub(crate) fn apply_rope(
     k: &Kernels,
@@ -794,7 +855,7 @@ pub(crate) fn apply_rope(
     launch(k, s, name, grid, dim3(threads, 1, 1), 0, &args)
 }
 
-/// KataGo 1.18.1 `customCudaApplyRoPELearnableRecompute`.
+/// KataGo 1.19.0 `customCudaApplyRoPELearnableRecompute`.
 pub(crate) fn apply_rope_learnable_recompute(
     k: &Kernels,
     s: &CudaStream,
@@ -840,7 +901,7 @@ fn check_rope_qk_heads(sh: RopeShape) -> Result<(), BackendError> {
     Ok(())
 }
 
-/// KataGo 1.18.1 `customCudaApplyRoPEQK`.
+/// KataGo 1.19.0 `customCudaApplyRoPEQK`.
 #[expect(clippy::too_many_arguments, reason = "KataGo's arguments")]
 pub(crate) fn apply_rope_qk(
     k: &Kernels,
@@ -877,7 +938,7 @@ pub(crate) fn apply_rope_qk(
     launch(k, s, name, grid, dim3(threads, 1, 1), 0, &args)
 }
 
-/// KataGo 1.18.1 `customCudaApplyRoPEQKLearnableRecompute`.
+/// KataGo 1.19.0 `customCudaApplyRoPEQKLearnableRecompute`.
 #[expect(clippy::too_many_arguments, reason = "KataGo's arguments")]
 pub(crate) fn apply_rope_qk_learnable_recompute(
     k: &Kernels,
@@ -894,6 +955,33 @@ pub(crate) fn apply_rope_qk_learnable_recompute(
     check_rope_qk_heads(sh)?;
     let what = "customCudaApplyRoPEQKLearnableRecompute";
     let threads = rope_threads(sh, what, "numHeads")?;
+    if half
+        && sh.num_pairs % 4 == 0
+        && sh.q_head_dim % 8 == 0
+        && q_stride % 8 == 0
+        && kv_stride % 8 == 0
+        && (q_buf | k_buf) & 15 == 0
+    {
+        let total_tokens = sh.batch * sh.seq_len;
+        let total_threads = total_tokens * sh.num_kv_heads * (sh.num_pairs / 4);
+        let args = [
+            P(q_buf),
+            P(k_buf),
+            P(freqs),
+            I(total_tokens),
+            I(sh.seq_len),
+            I(sh.num_heads),
+            I(sh.num_kv_heads),
+            I(sh.q_head_dim),
+            I(q_stride),
+            I(kv_stride),
+            I(sh.num_pairs),
+            I(nn_x_len),
+        ];
+        let grid = dim3(threads_to_blocks(total_threads, VEC_KERNEL_THREADS), 1, 1);
+        let name = "applyRoPEQKLearnableRecomputeHalfVecKernel";
+        return launch(k, s, name, grid, dim3(VEC_KERNEL_THREADS, 1, 1), 0, &args);
+    }
     let name = pick(
         half,
         "applyRoPEQKLearnableRecomputeKernel",
@@ -945,7 +1033,7 @@ pub(crate) struct AttentionArgs {
     pub(crate) v_head_dim: i32,
 }
 
-/// KataGo 1.18.1 `cudaflashmma.cuh` `flashAttentionMmaSupportsShape`.
+/// KataGo 1.19.0 `cudaflashmma.cuh` `flashAttentionMmaSupportsShape`.
 pub(crate) fn flash_attention_mma_supports_shape(
     num_heads: i32,
     num_kv_heads: i32,
@@ -962,8 +1050,8 @@ pub(crate) fn flash_attention_mma_supports_shape(
         && i64::from(num_heads) * i64::from(num_kv_heads) <= i64::from(i32::MAX)
 }
 
-/// KataGo 1.18.1 `cudaflashmma.cuh` `flashAttentionMmaSupportedOnCurrentDevice`: whether the
-/// loaded kernels have their sm_80 bodies, by running the probe kernel.
+/// KataGo 1.19.0 `cudaflashmma.cuh` `flashAttentionMmaSupportedOnCurrentDevice`: whether the
+/// loaded kernels have their sm_75 bodies, by running the probe kernel.
 pub(crate) fn flash_attention_mma_supported(k: &Kernels, s: &Arc<CudaStream>) -> bool {
     let probe = || -> Result<bool, BackendError> {
         let flag = s.alloc_zeros::<i32>(1).map_err(err)?;
@@ -984,7 +1072,17 @@ pub(crate) fn flash_attention_mma_supported(k: &Kernels, s: &Arc<CudaStream>) ->
     probe().unwrap_or(false)
 }
 
-/// KataGo 1.18.1 `customCudaFlashAttentionMma` (`launchFlashAttentionMma`): `Ok(false)` when
+/// What the matrix multiplies of the tensor-core attention kernel accumulate in, KataGo 1.19.0
+/// `fp16Accum`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MmaAccumulation {
+    /// FP16, twice the issue rate on GeForce cards and slightly less accurate.
+    Fp16,
+    /// FP32.
+    Fp32,
+}
+
+/// KataGo 1.19.0 `customCudaFlashAttentionMma` (`launchFlashAttentionMma`): `Ok(false)` when
 /// the shape, strides or alignment are unsupported, for the caller to fall back.
 pub(crate) fn flash_attention_mma(
     k: &Kernels,
@@ -992,6 +1090,7 @@ pub(crate) fn flash_attention_mma(
     a: AttentionArgs,
     q_stride: i32,
     kv_stride: i32,
+    accumulation: MmaAccumulation,
 ) -> Result<bool, BackendError> {
     if !flash_attention_mma_supports_shape(a.num_heads, a.num_kv_heads, a.q_head_dim, a.v_head_dim)
         || a.batch <= 0
@@ -1008,11 +1107,11 @@ pub(crate) fn flash_attention_mma(
     }
     #[expect(clippy::cast_precision_loss, reason = "KataGo's (float)qHeadDim")]
     let scale = 1.0 / (a.q_head_dim as f32).sqrt();
-    let name = if a.q_head_dim == 32 {
-        "flashmma::flashAttentionMmaKernel<32>"
-    } else {
-        "flashmma::flashAttentionMmaKernel<64>"
-    };
+    let name = format!(
+        "flashmma::flashAttentionMmaKernel<{}, {}>",
+        a.q_head_dim,
+        accumulation == MmaAccumulation::Fp16
+    );
     let grid = dim3(
         (a.seq_len + FMMA_BLOCK_Q - 1) / FMMA_BLOCK_Q,
         a.num_heads,
@@ -1031,30 +1130,35 @@ pub(crate) fn flash_attention_mma(
         I(q_stride),
         I(kv_stride),
     ];
-    launch(k, s, name, grid, dim3(FMMA_NWARPS * 32, 1, 1), 0, &args)?;
+    launch(k, s, &name, grid, dim3(FMMA_NWARPS * 32, 1, 1), 0, &args)?;
     Ok(true)
 }
 
-/// KataGo 1.18.1 `customCudaFlashAttention` (`FA_LAUNCH_FLOAT` and `FA_LAUNCH_HALF`).
+/// Whether [`flash_attention`] has a kernel for these head sizes: only the pairs that stay under
+/// the register cap on every architecture are instantiated. KataGo 1.19.0
+/// `customCudaFlashAttentionSupportsShape`.
+pub(crate) fn flash_attention_supports_shape(q_head_dim: i32, v_head_dim: i32) -> bool {
+    matches!(
+        (q_head_dim, v_head_dim),
+        (32, 32) | (32, 16) | (64, 64) | (64, 32) | (32, 64)
+    )
+}
+
+/// KataGo 1.19.0 `customCudaFlashAttention` (`FA_LAUNCH_FLOAT` and `FA_LAUNCH_HALF`).
 pub(crate) fn flash_attention(
     k: &Kernels,
     s: &CudaStream,
     half: bool,
     a: AttentionArgs,
 ) -> Result<(), BackendError> {
-    if a.batch * a.num_heads > 65535 {
+    if a.batch > 65535 || a.num_heads > 65535 {
         return Err(err(
-            "customCudaFlashAttention: batchSize * numHeads too large",
+            "customCudaFlashAttention: batchSize or numHeads too large",
         ));
     }
     #[expect(clippy::cast_precision_loss, reason = "KataGo's (float)qHeadDim")]
     let scale = 1.0 / (a.q_head_dim as f32).sqrt();
-    // Only the head size pairs that stay under the register cap on every architecture are
-    // instantiated (KataGo's comment).
-    if !matches!(
-        (a.q_head_dim, a.v_head_dim),
-        (32, 32) | (32, 16) | (64, 64) | (64, 32) | (32, 64)
-    ) {
+    if !flash_attention_supports_shape(a.q_head_dim, a.v_head_dim) {
         return Err(err(
             "customCudaFlashAttention: unsupported (qHeadDim,vHeadDim) combination",
         ));
@@ -1071,8 +1175,8 @@ pub(crate) fn flash_attention(
     let total_q_per_block = BLOCK_Q * Q_PER_THREAD;
     let grid = dim3(
         (a.seq_len + total_q_per_block - 1) / total_q_per_block,
-        a.batch * a.num_heads,
-        1,
+        a.num_heads,
+        a.batch,
     );
     let args = [
         P(a.q),
@@ -1088,7 +1192,7 @@ pub(crate) fn flash_attention(
     launch(k, s, &name, grid, dim3(BLOCK_Q, 1, 1), 0, &args)
 }
 
-/// KataGo 1.18.1 `customCudaMaskToAttnBiasFull`.
+/// KataGo 1.19.0 `customCudaMaskToAttnBiasFull`.
 #[expect(
     dead_code,
     reason = "used only by KataGo's cuDNN SDPA path, not built (NO_CUDNN_SDPA)"
@@ -1116,7 +1220,7 @@ pub(crate) fn mask_to_attn_bias_full(
     launch(k, s, name, grid, dim3(threads, 1, 1), 0, &args)
 }
 
-/// KataGo 1.18.1 `customCudaSwiGLU`.
+/// KataGo 1.19.0 `customCudaSwiGLU`.
 pub(crate) fn swiglu(
     k: &Kernels,
     s: &CudaStream,
@@ -1151,7 +1255,7 @@ pub(crate) fn swiglu(
     )
 }
 
-/// KataGo 1.18.1 `customCudaMaskedResidualAddNCHW`.
+/// KataGo 1.19.0 `customCudaMaskedResidualAddNCHW`.
 #[expect(clippy::too_many_arguments, reason = "KataGo's arguments")]
 #[expect(
     dead_code,
@@ -1189,7 +1293,7 @@ pub(crate) fn masked_residual_add_nchw(
     )
 }
 
-/// KataGo 1.18.1 `customCudaMaskedResidualAddNHWC`.
+/// KataGo 1.19.0 `customCudaMaskedResidualAddNHWC`.
 #[expect(clippy::too_many_arguments, reason = "KataGo's arguments")]
 pub(crate) fn masked_residual_add_nhwc(
     k: &Kernels,
@@ -1283,7 +1387,7 @@ fn rms_norm_half_vec(c: i32) -> Option<(i32, i32)> {
     None
 }
 
-/// KataGo 1.18.1 `customCudaMaskedResidualAddRMSNormNHWC`: `trunk += delta`, then the RMS
+/// KataGo 1.19.0 `customCudaMaskedResidualAddRMSNormNHWC`: `trunk += delta`, then the RMS
 /// norm of `trunk` into `out`. `b.input` is the trunk.
 pub(crate) fn masked_residual_add_rms_norm_nhwc(
     k: &Kernels,
@@ -1342,7 +1446,13 @@ fn rms_norm_args(b: RmsNormBufs, sh: RmsNormShape, size0: i32, size1: i32) -> [A
     ]
 }
 
-/// KataGo 1.18.1 `customCudaRMSNormGammaBetaNHWC`.
+/// Whether `rmsNormWarpNHWCHalfKernel` takes these channels and buffers. KataGo 1.19.0
+/// `customCudaRMSNormGammaBetaNHWC`.
+fn rms_norm_warp_supports(c: i32, b: RmsNormBufs) -> bool {
+    c > 0 && c % 128 == 0 && c <= 1024 && (b.input | b.out | b.gamma | b.beta) & 7 == 0
+}
+
+/// KataGo 1.19.0 `customCudaRMSNormGammaBetaNHWC`.
 pub(crate) fn rms_norm_gamma_beta_nhwc(
     k: &Kernels,
     s: &CudaStream,
@@ -1355,6 +1465,26 @@ pub(crate) fn rms_norm_gamma_beta_nhwc(
     let total_positions = sh.n * sh.xy;
     if total_positions <= 0 {
         return Ok(());
+    }
+    if half && rms_norm_warp_supports(sh.c, b) {
+        let name = format!("rmsNormWarpNHWCHalfKernel<{}>", sh.c);
+        let args = [
+            P(b.input),
+            P(b.out),
+            P(b.gamma),
+            P(b.beta),
+            P(b.mask),
+            I(total_positions),
+            F(sh.epsilon),
+            I(sh.activation),
+        ];
+        let grid = dim3(
+            threads_to_blocks(total_positions, RMS_NORM_WARPS_PER_BLOCK),
+            1,
+            1,
+        );
+        let block = dim3(RMS_NORM_WARPS_PER_BLOCK * GPU_WARP_BLOCK_MULTIPLE, 1, 1);
+        return launch(k, s, &name, grid, block, 0, &args);
     }
     let args = rms_norm_args(b, sh, sh.xy, sh.c);
     let grid = dim3(total_positions, 1, 1);
@@ -1372,7 +1502,7 @@ pub(crate) fn rms_norm_gamma_beta_nhwc(
     launch(k, s, name, grid, dim3(threads, 1, 1), shared, &args)
 }
 
-/// KataGo 1.18.1 `customCudaRMSNormGammaBetaNCHW`.
+/// KataGo 1.19.0 `customCudaRMSNormGammaBetaNCHW`.
 pub(crate) fn rms_norm_gamma_beta_nchw(
     k: &Kernels,
     s: &CudaStream,
@@ -1404,18 +1534,18 @@ pub(crate) fn rms_norm_gamma_beta_nchw(
     )
 }
 
-/// KataGo 1.18.1 `spatialRMSNormBlocksPerBatch`.
+/// KataGo 1.19.0 `spatialRMSNormBlocksPerBatch`.
 fn spatial_rms_norm_blocks_per_batch(total_elems: i32) -> i32 {
     let max_useful = ((total_elems + TARGET_NUM_THREADS - 1) / TARGET_NUM_THREADS).max(1);
     SPATIAL_RMSNORM_BLOCKS_PER_BATCH.min(max_useful)
 }
 
-/// KataGo 1.18.1 `spatialRMSNormApplyBlocks`: grid-stride caps the blocks at 256.
+/// KataGo 1.19.0 `spatialRMSNormApplyBlocks`: grid-stride caps the blocks at 256.
 fn spatial_rms_norm_apply_blocks(total_elems: i32, threads: i32) -> i32 {
     ((total_elems + threads - 1) / threads).clamp(1, 256)
 }
 
-/// KataGo 1.18.1 `customCudaSpatialRMSNormNHWC` and `customCudaSpatialRMSNormNCHW`: the RMS
+/// KataGo 1.19.0 `customCudaSpatialRMSNormNHWC` and `customCudaSpatialRMSNormNCHW`: the RMS
 /// norm over each board, in three kernels. `sum_sq_buf` holds
 /// [`CUDA_SPATIAL_RMSNORM_SUMSQ_STRIDE`] floats for each batch element.
 #[expect(clippy::too_many_arguments, reason = "KataGo's arguments")]
@@ -1512,6 +1642,9 @@ pub(crate) fn spatial_rms_norm(
 
 #[cfg(test)]
 mod tests {
+    use cudarc::driver::{CudaSlice, DevicePtr};
+    use half::f16;
+
     use super::*;
 
     #[test]
@@ -1563,7 +1696,51 @@ mod tests {
                 assert!(names.contains(&name.as_str()), "{name}");
             }
         }
+        for act in [0, 1, 2, 3, 12] {
+            for masked in [false, true] {
+                let name = format!("applyCScaleBiasNHWCHalfVec8Kernel<{act}, {masked}>");
+                assert!(names.contains(&name.as_str()), "{name}");
+            }
+        }
+        for c in (128..=1024).step_by(128) {
+            let name = format!("rmsNormWarpNHWCHalfKernel<{c}>");
+            assert!(names.contains(&name.as_str()), "{name}");
+        }
+        for head_dim in [32, 64] {
+            for fp16 in [false, true] {
+                let name = format!("flashmma::flashAttentionMmaKernel<{head_dim}, {fp16}>");
+                assert!(names.contains(&name.as_str()), "{name}");
+            }
+        }
+        assert!(names.contains(&"applyRoPEQKLearnableRecomputeHalfVecKernel"));
         assert!(c_scale_bias_name("NCHW", 7, false, false).is_err());
+    }
+
+    #[test]
+    fn the_warp_rms_norm_takes_multiples_of_128_channels() {
+        let aligned = RmsNormBufs {
+            input: 64,
+            out: 128,
+            gamma: 8,
+            beta: 16,
+            mask: 2,
+        };
+        assert!(rms_norm_warp_supports(128, aligned));
+        assert!(rms_norm_warp_supports(1024, aligned));
+        assert!(!rms_norm_warp_supports(1152, aligned));
+        assert!(!rms_norm_warp_supports(192, aligned));
+        let odd = RmsNormBufs { out: 12, ..aligned };
+        assert!(!rms_norm_warp_supports(128, odd));
+    }
+
+    #[test]
+    fn small_mish_calls_keep_the_scalar_kernel() {
+        let uses = |sms, activation, n| use_vec8_for_c_scale_bias(sms, activation, n);
+        assert!(uses(60, ACTIVATION_SILU, 1));
+        assert!(!uses(60, ACTIVATION_MISH, 359_999));
+        assert!(uses(60, ACTIVATION_MISH, 360_000));
+        assert!(!uses(0, ACTIVATION_MISH_SCALE8, 799_999));
+        assert!(uses(0, ACTIVATION_MISH_SCALE8, 800_000));
     }
 
     #[test]
@@ -1628,8 +1805,187 @@ mod tests {
         copy_to_half(&k, &s, p(&d_in), d_half.device_ptr(&s).0, len).unwrap();
         copy_from_half(&k, &s, d_half.device_ptr(&s).0, p(&d_out), len).unwrap();
         assert_eq!(s.clone_dtoh(&d_out).unwrap(), input);
-        let (major, _) = ctx.compute_capability().unwrap();
-        assert_eq!(flash_attention_mma_supported(&k, &s), major >= 8);
+        assert!(flash_attention_mma_supported(&k, &s));
+    }
+
+    /// Made-up values between -1 and 1, the same for the same `seed`.
+    fn made_up(len: usize, seed: u32) -> Vec<f32> {
+        let mut x = seed;
+        (0..len)
+            .map(|_| {
+                x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (x >> 16) as f32 / 32768.0 - 1.0
+            })
+            .collect()
+    }
+
+    /// The largest difference of two outputs, which must not be all zeros.
+    fn largest_difference(a: &[f32], b: &[f32]) -> f32 {
+        assert_eq!(a.len(), b.len());
+        assert!(a.iter().any(|v| v.abs() > 0.01), "an output of zeros");
+        let diffs = a.iter().zip(b).map(|(x, y)| (x - y).abs());
+        diffs.fold(0.0, f32::max)
+    }
+
+    /// What the fp16 kernels' rounding may add up to on the made-up values.
+    const FP16_TOLERANCE: f32 = 0.01;
+
+    /// The GPU, for the tests that compare fp16 kernels with fp32 ones.
+    struct Gpu {
+        s: Arc<CudaStream>,
+        k: Kernels,
+    }
+
+    impl Gpu {
+        fn new() -> Self {
+            let ctx = cudarc::driver::CudaContext::new(0).expect("CUDA device 0");
+            Self {
+                s: ctx.default_stream(),
+                k: Kernels::load(&ctx).expect("kernels"),
+            }
+        }
+
+        fn up(&self, v: &[f32]) -> CudaSlice<f32> {
+            self.s.clone_htod(v).unwrap()
+        }
+
+        fn up_half(&self, v: &[f32]) -> CudaSlice<u16> {
+            let bits: Vec<u16> = v.iter().map(|&x| f16::from_f32(x).to_bits()).collect();
+            self.s.clone_htod(&bits).unwrap()
+        }
+
+        fn down(&self, d: &CudaSlice<f32>) -> Vec<f32> {
+            self.s.clone_dtoh(d).unwrap()
+        }
+
+        fn down_half(&self, d: &CudaSlice<u16>) -> Vec<f32> {
+            let bits = self.s.clone_dtoh(d).unwrap();
+            bits.iter().map(|&b| f16::from_bits(b).to_f32()).collect()
+        }
+    }
+
+    /// KataGo 1.19.0's vectorized fp16 kernels give what the scalar fp32 kernels give.
+    #[test]
+    #[ignore = "needs an NVIDIA GPU"]
+    fn vectorized_kernels_match_the_scalar_ones() {
+        let gpu = Gpu::new();
+        let (s, k) = (&gpu.s, &gpu.k);
+        // Channels and positions that differ, so that arguments in the wrong order show.
+        let (n, xy, c) = (3i32, 25i32, 256i32);
+        let total = (n * xy * c) as usize;
+        let input = made_up(total, 1);
+        let (scale, bias) = (made_up(c as usize, 2), made_up(c as usize, 3));
+        let mask: Vec<f32> = (0..n * xy).map(|i| f32::from(i % 5 != 0)).collect();
+        let full = [&input, &scale, &bias, &mask].map(|v| gpu.up(v));
+        let half = [&input, &scale, &bias, &mask].map(|v| gpu.up_half(v));
+        let out = gpu.up(&vec![0.0; total]);
+        let out_half = gpu.up_half(&vec![0.0; total]);
+        for (activation, masked) in [
+            (ACTIVATION_IDENTITY, true),
+            (ACTIVATION_RELU, false),
+            (ACTIVATION_SILU, true),
+        ] {
+            let bufs = |b: [DevPtr; 4], out| ScaleBiasBufs {
+                input: b[0],
+                out,
+                scale: b[1],
+                biases: b[2],
+                mask: if masked { b[3] } else { 0 },
+            };
+            let norm_bufs = |b: [DevPtr; 4], out| RmsNormBufs {
+                input: b[0],
+                out,
+                gamma: b[1],
+                beta: b[2],
+                mask: if masked { b[3] } else { 0 },
+            };
+            let full = full.each_ref().map(|b| b.device_ptr(s).0);
+            let half = half.each_ref().map(|b| b.device_ptr(s).0);
+            let (o, oh) = (out.device_ptr(s).0, out_half.device_ptr(s).0);
+            let run = |fp16, b| apply_c_scale_bias_nhwc(k, s, fp16, b, n, xy, c, activation);
+            run(false, bufs(full, o)).unwrap();
+            run(true, bufs(half, oh)).unwrap();
+            let d = largest_difference(&gpu.down(&out), &gpu.down_half(&out_half));
+            assert!(d < FP16_TOLERANCE, "scale and bias {activation}: {d}");
+            let sh = RmsNormShape {
+                n,
+                xy,
+                c,
+                epsilon: 1e-6,
+                activation,
+            };
+            rms_norm_gamma_beta_nhwc(k, s, false, norm_bufs(full, o), sh).unwrap();
+            assert!(rms_norm_warp_supports(c, norm_bufs(half, oh)));
+            rms_norm_gamma_beta_nhwc(k, s, true, norm_bufs(half, oh), sh).unwrap();
+            let d = largest_difference(&gpu.down(&out), &gpu.down_half(&out_half));
+            assert!(d < FP16_TOLERANCE, "RMS norm {activation}: {d}");
+        }
+    }
+
+    /// The fp16 RoPE and tensor-core attention kernels give what the scalar fp32 ones give, for
+    /// more than one position in the batch and query heads that share key heads.
+    #[test]
+    #[ignore = "needs an NVIDIA GPU"]
+    fn fp16_attention_matches_the_scalar_one() {
+        let gpu = Gpu::new();
+        let (s, k) = (&gpu.s, &gpu.k);
+        let (n, xy) = (3i32, 25i32);
+        let mask: Vec<f32> = (0..n * xy).map(|i| f32::from(i % 5 != 0)).collect();
+        let (mask, half_mask) = (gpu.up(&mask), gpu.up_half(&mask));
+        // RoPE on 4 query heads sharing 2 key heads, then attention, on a 5x5 board.
+        let (heads, kv_heads, head_dim) = (4i32, 2i32, 32i32);
+        let (q_stride, kv_stride) = (heads * head_dim, kv_heads * head_dim);
+        let q = made_up((n * xy * q_stride) as usize, 4);
+        let key = made_up((n * xy * kv_stride) as usize, 5);
+        let v = made_up((n * xy * kv_stride) as usize, 6);
+        let freqs = gpu.up(&made_up((kv_heads * head_dim) as usize, 7));
+        let sh = RopeShape {
+            batch: n,
+            seq_len: xy,
+            num_heads: heads,
+            num_kv_heads: kv_heads,
+            q_head_dim: head_dim,
+            num_pairs: head_dim / 2,
+        };
+        let (dq, dk, dv) = (gpu.up(&q), gpu.up(&key), gpu.up(&v));
+        let (hq, hk, hv) = (gpu.up_half(&q), gpu.up_half(&key), gpu.up_half(&v));
+        let p = |b: &CudaSlice<f32>| b.device_ptr(s).0;
+        let ph = |b: &CudaSlice<u16>| b.device_ptr(s).0;
+        let rope = |fp16, q, key| {
+            let f = p(&freqs);
+            apply_rope_qk_learnable_recompute(k, s, fp16, q, key, f, sh, q_stride, kv_stride, 5)
+        };
+        rope(false, p(&dq), p(&dk)).unwrap();
+        rope(true, ph(&hq), ph(&hk)).unwrap();
+        let rotated = gpu.down(&dq);
+        assert!(largest_difference(&rotated, &q) > 0.1, "not rotated");
+        assert!(largest_difference(&rotated, &gpu.down_half(&hq)) < FP16_TOLERANCE);
+        let keys = gpu.down(&dk);
+        assert!(largest_difference(&keys, &gpu.down_half(&hk)) < FP16_TOLERANCE);
+        let out = gpu.up(&vec![0.0; q.len()]);
+        let args = |q, k, v, mask, output| AttentionArgs {
+            q,
+            k,
+            v,
+            mask,
+            output,
+            batch: n,
+            seq_len: xy,
+            num_heads: heads,
+            num_kv_heads: kv_heads,
+            q_head_dim: head_dim,
+            v_head_dim: head_dim,
+        };
+        let a = args(p(&dq), p(&dk), p(&dv), p(&mask), p(&out));
+        flash_attention(k, s, false, a).unwrap();
+        let want = gpu.down(&out);
+        for accumulation in [MmaAccumulation::Fp16, MmaAccumulation::Fp32] {
+            let out = gpu.up_half(&vec![0.0; q.len()]);
+            let a = args(ph(&hq), ph(&hk), ph(&hv), ph(&half_mask), ph(&out));
+            assert!(flash_attention_mma(k, s, a, q_stride, kv_stride, accumulation).unwrap());
+            let d = largest_difference(&want, &gpu.down_half(&out));
+            assert!(d < FP16_TOLERANCE, "attention {accumulation:?}: {d}");
+        }
     }
 
     #[test]

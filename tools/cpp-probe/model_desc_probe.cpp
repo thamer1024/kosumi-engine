@@ -1,4 +1,4 @@
-// Loads a model with KataGo 1.18.1's ModelDesc::loadFromFileMaybeGZipped (which also applies
+// Loads a model with KataGo 1.19.0's ModelDesc::loadFromFileMaybeGZipped (which also applies
 // transformToReduceActivations) and prints one JSON line per layer, in file order, with its
 // sizes and an FNV-1a hash of the bit patterns of its weights after loading.
 //

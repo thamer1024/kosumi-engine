@@ -6,9 +6,13 @@
 //! that an app can measure when it chooses, without a second program.
 //!
 //! The request and answer are described in `DIFFERENCES.md` ("The `benchmark` action").
+//! With `tune: "all"` it first compares the configurations the machine can run
+//! (`benchmark_configs.rs`).
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -24,10 +28,14 @@ use crate::game::history::{BoardHistory, BoardHistoryModes};
 use crate::game::rules::Rules;
 use crate::json_format::to_katago_json;
 use crate::nn::backend::{BackendKind, BatchPolicy};
-use crate::nn::desc::ModelDesc;
 use crate::nn::eval::NNEvaluator;
+use crate::nn::net_header::Net;
 use crate::search::params::SearchParams;
 use crate::search::searcher::Search;
+use crate::trials::Trials;
+
+#[path = "benchmark_configs.rs"]
+mod configs;
 
 /// KataGo `defaultMaxVisits` of the Eigen (CPU) build.
 const DEFAULT_VISITS_CPU: i64 = 80;
@@ -45,11 +53,27 @@ const TERNARY_SEARCH_INITIAL_MAX: i32 = 32;
 const ELO_GAIN_PER_DOUBLING: f64 = 250.0;
 /// KataGo's limit on `-threads` values.
 const MAX_THREADS: i64 = 4096;
+/// The time a benchmark with `tune: "all"` should stay within by default: ten minutes, as long
+/// as an app may ask a user to wait in its settings.
+const DEFAULT_MAX_SECONDS: f64 = 600.0;
+/// The range of `maxSeconds`.
+const MAX_SECONDS_RANGE: (f64, f64) = (10.0, 86_400.0);
 
-/// Makes an evaluator of a model on the engine's backend, for this many evaluations at once and
-/// a net of this board size.
+/// The time limit of a search that has none. KataGo `benchmarkSearchOnPositionsAndPrint`.
+const NO_TIME_LIMIT: f64 = 1e20;
+
+/// Where an evaluator runs: a backend, and config overrides (`-override-config` form) that
+/// pick its net and server threads, empty for the engine's own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Variant {
+    pub(crate) backend: BackendKind,
+    pub(crate) overrides: String,
+}
+
+/// Makes an evaluator of a model as a variant of the engine's config, for this many evaluations
+/// at once and a net of this board size.
 pub(crate) type MakeEvaluator =
-    dyn Fn(&ModelDesc, i32, usize) -> Result<NNEvaluator, String> + Send + Sync;
+    dyn Fn(&Net, &Variant, i32, usize) -> Result<NNEvaluator, String> + Send + Sync;
 
 /// What a benchmark needs from the engine's start.
 pub(crate) struct BenchmarkSetup {
@@ -65,6 +89,18 @@ pub(crate) struct BenchmarkSetup {
     pub(crate) max_board_len: usize,
     /// Makes the evaluators, as the engine's start does.
     pub(crate) make_evaluator: Box<MakeEvaluator>,
+    /// The backends `tune: "all"` may try: the one asked for, or with `auto` those built in
+    /// whose start has not stopped the process before.
+    pub(crate) backends: Vec<BackendKind>,
+    /// The backend the engine was asked for, which the saved settings are measured for.
+    pub(crate) backend_asked: BackendKind,
+    /// `homeDataDir`, under which `save` keeps the settings (`tuning`).
+    pub(crate) home_data_dir: PathBuf,
+    /// The record of backends that stopped the process, kept with `auto`: `tune: "all"` tries
+    /// backends the engine's start did not reach, whose libraries may crash as at a start.
+    pub(crate) trials: Option<Trials>,
+    /// The config's `numAnalysisThreads`, which sizes the batches recommended.
+    pub(crate) num_analysis_threads: i32,
 }
 
 impl std::fmt::Debug for BenchmarkSetup {
@@ -85,6 +121,42 @@ struct Request {
     num_positions: usize,
     seconds_per_game_move: f64,
     board_size: usize,
+    /// `tune: "all"`: the configurations first (`benchmark_configs.rs`), then the threads.
+    tune_all: bool,
+    /// `save`: keep the result for the next start (`tuning`). Only with `tune: "all"`.
+    save: bool,
+    /// `maxSeconds`: the time `tune: "all"` should stay within.
+    max_seconds: f64,
+}
+
+/// Reads `tune`, `save` and `maxSeconds`.
+fn parse_tuning(input: &Map<String, Value>) -> Result<(bool, bool, f64), (&'static str, String)> {
+    let tune_all = match input.get("tune") {
+        None => false,
+        Some(v) => match v.as_str() {
+            Some("threads") => false,
+            Some("all") => true,
+            _ => return Err(("tune", "Must be \"threads\" or \"all\"".to_owned())),
+        },
+    };
+    let save = match input.get("save") {
+        None => false,
+        Some(v) => v
+            .as_bool()
+            .ok_or(("save", "Must be a boolean".to_owned()))?,
+    };
+    if save && !tune_all {
+        return Err(("save", "Needs \"tune\": \"all\"".to_owned()));
+    }
+    let (min, max) = MAX_SECONDS_RANGE;
+    let max_seconds = match input.get("maxSeconds") {
+        None => DEFAULT_MAX_SECONDS,
+        Some(v) => v.as_f64().filter(|s| (min..=max).contains(s)).ok_or((
+            "maxSeconds",
+            format!("Must be a number from {min} to {max}"),
+        ))?,
+    };
+    Ok((tune_all, save, max_seconds))
 }
 
 /// Reads the request's fields, each optional; a bad one gives its name and the error.
@@ -152,12 +224,16 @@ fn parse_request(
             Some(threads)
         }
     };
+    let (tune_all, save, max_seconds) = parse_tuning(input)?;
     Ok(Request {
         visits,
         threads,
         num_positions,
         seconds_per_game_move,
         board_size,
+        tune_all,
+        save,
+        max_seconds,
     })
 }
 
@@ -295,13 +371,24 @@ impl Game {
 struct Bench<'a> {
     setup: &'a BenchmarkSetup,
     request: &'a Request,
-    desc: ModelDesc,
+    /// The model, or its header alone, which only the Neural Engine runs.
+    net: Net,
     game: Game,
     positions: Vec<usize>,
     evaluator: Option<NNEvaluator>,
     stop: &'a Arc<AtomicBool>,
     seed_rand: Rand,
     searches_begun: u64,
+    /// Where the evaluators run: the engine's own, or a configuration being compared.
+    variant: Variant,
+    /// The visits of each search.
+    visits: i64,
+    /// The seconds after which a search ends with fewer visits, so that `tune: "all"` keeps to
+    /// `maxSeconds` on a slow device; [`NO_TIME_LIMIT`] otherwise, as KataGo.
+    search_seconds: f64,
+    /// The device of the evaluator measured last, for the answers; the engine's own until one
+    /// is made. Shared with whoever writes the answers while this measures.
+    device: Rc<RefCell<String>>,
 }
 
 impl Bench<'_> {
@@ -316,11 +403,37 @@ impl Bench<'_> {
     /// Makes an evaluator for up to `max_threads` threads, dropping the last one first.
     /// KataGo `reallocateNNEvalWithEnoughBatchSize` with the backend's default batch size
     /// (`MaxBatchSizeRequest::fromConcurrency`).
+    ///
+    /// A backend other than the engine's own is noted in the record of trials meanwhile, as at
+    /// start: if it stops the process, neither the next start nor the next benchmark tries it.
+    /// The engine's own has already started, and closing the app must not rule it out.
     fn allocate(&mut self, max_threads: i32) -> Result<(), Stopped> {
+        let backend = self.variant.backend;
+        let trials = (self.setup.trials.as_ref())
+            .filter(|_| backend != BackendKind::Cpu && backend != self.setup.backend);
+        if let Some(t) = trials {
+            t.begin(backend.label());
+        }
+        let made = self.make_evaluator(max_threads);
+        if let Some(t) = trials {
+            t.end();
+        }
+        made
+    }
+
+    /// Makes the evaluator of [`Self::allocate`] and runs its first search.
+    fn make_evaluator(&mut self, max_threads: i32) -> Result<(), Stopped> {
         self.evaluator = None;
-        let evaluator =
-            (self.setup.make_evaluator)(&self.desc, max_threads, self.request.board_size)
-                .map_err(Stopped::Failed)?;
+        let evaluator = (self.setup.make_evaluator)(
+            &self.net,
+            &self.variant,
+            max_threads,
+            self.request.board_size,
+        )
+        .map_err(Stopped::Failed)?;
+        // The benchmark's evaluator may run elsewhere than the engine's: another board size has
+        // another net, and a configuration compared has its own.
+        *self.device.borrow_mut() = evaluator.device();
         self.evaluator = Some(evaluator);
         self.warm_start()
     }
@@ -334,7 +447,7 @@ impl Bench<'_> {
         params.num_threads = num_threads;
         params.max_visits = visits;
         params.max_playouts = visits;
-        params.max_time = 1e20;
+        params.max_time = self.search_seconds;
         params.search_factor_after_one_pass = 1.0;
         params.search_factor_after_two_pass = 1.0;
         params
@@ -365,10 +478,23 @@ impl Bench<'_> {
         search.run().map_err(|e| Stopped::Failed(e.to_string()))
     }
 
-    /// Searches the positions with `num_threads` threads. KataGo
-    /// `prepareNNEvalForNumThreads` and `benchmarkSearchOnPositionsAndPrint`.
-    fn measure(&mut self, num_threads: i32) -> Result<Measured, Stopped> {
+    /// Searches the positions with `num_threads` threads, telling `on_position` the totals so
+    /// far after each. KataGo `prepareNNEvalForNumThreads` and
+    /// `benchmarkSearchOnPositionsAndPrint`.
+    fn measure(
+        &mut self,
+        num_threads: i32,
+        on_position: &mut dyn FnMut(&Measured),
+    ) -> Result<Measured, Stopped> {
         self.check_stop()?;
+        // KataGo rebuilds a backend that pads every batch for each number of threads, so that
+        // low thread counts do not pay for padding that a run with them would not have.
+        if self.evaluator().batch_policy() == BatchPolicy::FixedShape {
+            let wanted = crate::batch_setup::fixed_shape_max_batch_size(num_threads);
+            if self.evaluator().max_batch_size() != usize::try_from(wanted).ok() {
+                self.allocate(num_threads)?;
+            }
+        }
         // KataGo respawns the Eigen backend's server threads, one per search thread up to
         // the cores (`Setup::computeDefaultEigenBackendThreads`), and warms them again.
         if self.evaluator().batch_policy() == BatchPolicy::CpuLocal {
@@ -384,7 +510,7 @@ impl Bench<'_> {
         let evaluator = self.evaluator();
         evaluator.clear_cache();
         evaluator.clear_stats();
-        let params = self.params(num_threads, self.request.visits);
+        let params = self.params(num_threads, self.visits);
         let bot_seed = self.seed_rand.next_u64().to_string();
         let (mut board, mut hist) = self.game.start();
         let mut next_pla = Player::Black;
@@ -397,6 +523,11 @@ impl Bench<'_> {
             nn_rows: 0,
             nn_batches: 0,
         };
+        // KataGo `PlayUtils::benchmarkSearchOnPositionsAndPrint`: one search for all the
+        // positions, so that its threads are kept.
+        let evaluator = self.evaluator.as_ref().expect("allocated before measuring");
+        let mut search = Search::new(params, evaluator, next_pla, &board, &hist, false);
+        search.set_stop(Arc::clone(self.stop));
         for &idx in &self.positions {
             while move_num < idx {
                 let (pla, loc) = self.game.moves[move_num];
@@ -410,20 +541,19 @@ impl Bench<'_> {
                 move_num += 1;
             }
             self.searches_begun += 1;
-            let evaluator = self.evaluator();
-            let mut search = Search::new(params.clone(), evaluator, next_pla, &board, &hist, false);
+            search.clear_search();
+            search.set_position(next_pla, &board, &hist);
             search.set_rand_seed(&bot_seed, self.searches_begun);
-            search.set_stop(Arc::clone(self.stop));
             evaluator.clear_cache();
             let start = Instant::now();
             search.run().map_err(|e| Stopped::Failed(e.to_string()))?;
             measured.seconds += start.elapsed().as_secs_f64();
             measured.positions += 1;
             measured.visits += search.root_visits();
-            drop(search);
+            on_position(&measured);
             self.check_stop()?;
         }
-        (measured.nn_rows, measured.nn_batches) = self.evaluator().stats();
+        (measured.nn_rows, measured.nn_batches) = evaluator.stats();
         Ok(measured)
     }
 }
@@ -433,6 +563,7 @@ impl Bench<'_> {
 fn auto_tune(
     bench: &mut Bench<'_>,
     report: &mut dyn FnMut(&[Measured]),
+    on_position: &mut dyn FnMut(&Measured),
 ) -> Result<Vec<Measured>, Stopped> {
     let seconds = bench.request.seconds_per_game_move;
     let mut possible: Vec<i32> = Vec::new();
@@ -470,7 +601,7 @@ fn auto_tune(
             if let Some(m) = cache.get(&n) {
                 return Ok(*m);
             }
-            let m = bench.measure(n)?;
+            let m = bench.measure(n, on_position)?;
             cache.insert(n, m);
             report(&cache.values().copied().collect::<Vec<_>>());
             Ok(m)
@@ -510,11 +641,12 @@ fn fixed_threads(
     bench: &mut Bench<'_>,
     threads: &[i32],
     report: &mut dyn FnMut(&[Measured]),
+    on_position: &mut dyn FnMut(&Measured),
 ) -> Result<Vec<Measured>, Stopped> {
     bench.allocate(threads.iter().copied().max().unwrap_or(1))?;
     let mut results = Vec::new();
     for &n in threads {
-        results.push(bench.measure(n)?);
+        results.push(bench.measure(n, on_position)?);
         report(&results);
     }
     Ok(results)
@@ -537,10 +669,11 @@ fn best_threads(results: &[Measured], seconds_per_game_move: f64) -> i32 {
     best
 }
 
-/// The answer: the request with the settings used, the backend and the results added.
+/// The answer: the request with the settings used, the backend, the `device` measured on and
+/// the results added.
 fn answer(
     input: &Map<String, Value>,
-    setup: &BenchmarkSetup,
+    (setup, device): (&BenchmarkSetup, &str),
     request: &Request,
     results: &[Measured],
     during: bool,
@@ -548,7 +681,7 @@ fn answer(
     let mut out = input.clone();
     let seconds = request.seconds_per_game_move;
     out.insert("backend".to_owned(), setup.backend.label().into());
-    out.insert("device".to_owned(), setup.device.clone().into());
+    out.insert("device".to_owned(), device.into());
     out.insert("visits".to_owned(), request.visits.into());
     out.insert("numPositions".to_owned(), request.num_positions.into());
     out.insert("boardSize".to_owned(), request.board_size.into());
@@ -565,6 +698,44 @@ fn answer(
     Value::Object(out)
 }
 
+/// A benchmark of the main model on the engine's own evaluators, or `None` once the model's
+/// failure to load is sent.
+fn new_bench<'a>(
+    setup: &'a BenchmarkSetup,
+    id: &str,
+    request: &'a Request,
+    stop: &'a Arc<AtomicBool>,
+    send: &mut dyn FnMut(Value),
+) -> Option<Bench<'a>> {
+    let game = Game::builtin(request.board_size).expect("checked with the request");
+    let net = match Net::load(&setup.model) {
+        Ok(d) => d,
+        Err(e) => {
+            send(error_for_id(id, "", &e.to_string()));
+            return None;
+        }
+    };
+    let positions = game.positions(request.num_positions);
+    Some(Bench {
+        setup,
+        request,
+        net,
+        game,
+        positions,
+        evaluator: None,
+        stop,
+        seed_rand: Rand::from_u64_seed(crate::engine::entropy_seed()),
+        searches_begun: 0,
+        variant: Variant {
+            backend: setup.backend,
+            overrides: String::new(),
+        },
+        visits: request.visits,
+        search_seconds: NO_TIME_LIMIT,
+        device: Rc::new(RefCell::new(setup.device.clone())),
+    })
+}
+
 /// Runs one benchmark and sends its answers.
 fn run(
     setup: &BenchmarkSetup,
@@ -574,45 +745,34 @@ fn run(
     stop: &Arc<AtomicBool>,
     send: &mut dyn FnMut(Value),
 ) {
-    let game = Game::builtin(request.board_size).expect("checked with the request");
-    let desc = match ModelDesc::load(&setup.model) {
-        Ok(d) => d,
-        Err(e) => {
-            send(error_for_id(id, "", &e.to_string()));
-            return;
-        }
+    if request.tune_all {
+        configs::run_all(setup, id, input, request, stop, send);
+        return;
+    }
+    let Some(mut bench) = new_bench(setup, id, request, stop, send) else {
+        return;
     };
-    let positions = game.positions(request.num_positions);
-    let mut bench = Bench {
-        setup,
-        request,
-        desc,
-        game,
-        positions,
-        evaluator: None,
-        stop,
-        seed_rand: Rand::from_u64_seed(crate::engine::entropy_seed()),
-        searches_begun: 0,
-    };
+    let device = Rc::clone(&bench.device);
+    let on = |device: &RefCell<String>| device.borrow().clone();
     let mut so_far = Vec::new();
     let mut report = |results: &[Measured]| {
         so_far = results.to_vec();
-        send(answer(input, setup, request, results, true));
+        send(answer(input, (setup, &on(&device)), request, results, true));
     };
     let outcome = match &request.threads {
-        Some(threads) => fixed_threads(&mut bench, threads, &mut report),
-        None => auto_tune(&mut bench, &mut report),
+        Some(threads) => fixed_threads(&mut bench, threads, &mut report, &mut |_| {}),
+        None => auto_tune(&mut bench, &mut report, &mut |_| {}),
     };
     drop(bench);
     match outcome {
         Ok(results) => {
-            let mut out = answer(input, setup, request, &results, false);
+            let mut out = answer(input, (setup, &on(&device)), request, &results, false);
             let best = best_threads(&results, request.seconds_per_game_move);
             out["recommended"] = json!({ "numSearchThreadsPerAnalysisThread": best });
             send(out);
         }
         Err(Stopped::Terminated) => {
-            let mut out = answer(input, setup, request, &so_far, false);
+            let mut out = answer(input, (setup, &on(&device)), request, &so_far, false);
             out["terminated"] = true.into();
             send(out);
         }
@@ -752,6 +912,120 @@ mod tests {
         let m = measured(1, 10_000, 10.0);
         let expected = 250.0 * 1000f64.log2() - 7.0 * (1600.0f64 / 5800.0).powf(0.85);
         assert!((m.elo_effect(5.0) - expected).abs() < 1e-9);
+    }
+
+    /// A setup whose engine reports `device` and whose benchmarks run the b10c128 net on the CPU.
+    fn setup_started_on(device: &str) -> BenchmarkSetup {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        BenchmarkSetup {
+            model: root.join("reference/model/kata1-b10c128-s1141046784-d204142634.txt.gz"),
+            backend: BackendKind::Cpu,
+            device: device.to_owned(),
+            params: SearchParams::default(),
+            max_board_len: 19,
+            make_evaluator: Box::new(|net, _variant, _max_threads, board| {
+                let desc = net.desc().ok_or("a header alone")?;
+                let precision = crate::nn::compute::WeightPrecision::F32;
+                NNEvaluator::new(desc, board, board, BackendKind::Cpu, precision)
+                    .map_err(|e| e.to_string())
+            }),
+            backends: vec![BackendKind::Cpu],
+            backend_asked: BackendKind::Cpu,
+            home_data_dir: PathBuf::new(),
+            trials: None,
+            num_analysis_threads: 1,
+        }
+    }
+
+    #[test]
+    fn the_answers_device_is_the_one_measured_on() {
+        let setup = setup_started_on("the engine's own");
+        let request = Request {
+            visits: 2,
+            threads: Some(vec![1]),
+            num_positions: 1,
+            seconds_per_game_move: 5.0,
+            board_size: 9,
+            tune_all: false,
+            save: false,
+            max_seconds: DEFAULT_MAX_SECONDS,
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut bench = new_bench(&setup, "b", &request, &stop, &mut |_| {}).unwrap();
+        let device = Rc::clone(&bench.device);
+        let in_answer = |device: &str| {
+            answer(&Map::new(), (&setup, device), &request, &[], true)["device"].clone()
+        };
+        // Until an evaluator is made, the engine's.
+        assert_eq!(in_answer(&device.borrow()), "the engine's own");
+        assert!(bench.allocate(1).is_ok());
+        let measured_on = bench.evaluator().device();
+        assert_ne!(measured_on, "the engine's own");
+        assert_eq!(in_answer(&device.borrow()), measured_on.as_str());
+    }
+
+    fn small_request(visits: i64) -> Request {
+        Request {
+            visits,
+            threads: Some(vec![1]),
+            num_positions: 1,
+            seconds_per_game_move: 5.0,
+            board_size: 9,
+            tune_all: true,
+            save: false,
+            max_seconds: DEFAULT_MAX_SECONDS,
+        }
+    }
+
+    #[test]
+    fn a_search_is_cut_short_at_its_time() {
+        /// Far more than a CPU searches in the time given.
+        const VISITS: i64 = 1_000_000;
+        let setup = setup_started_on("the engine's own");
+        let request = small_request(VISITS);
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut bench = new_bench(&setup, "b", &request, &stop, &mut |_| {}).unwrap();
+        assert!(bench.allocate(1).is_ok());
+        bench.search_seconds = 0.2;
+        let Ok(measured) = bench.measure(1, &mut |_| {}) else {
+            panic!("not measured");
+        };
+        assert!(measured.visits > 0 && measured.visits < VISITS);
+        assert!(measured.visits_per_second() > 0.0);
+    }
+
+    #[test]
+    fn a_backend_not_started_yet_is_noted_while_its_evaluator_is_made() {
+        let home = std::env::temp_dir().join(format!("kosumi-bench-{}", std::process::id()));
+        let open = || Trials::open(&home, "libraries".to_owned(), false);
+        // Stands for a GPU backend, which this build may not have.
+        let other = BackendKind::Auto;
+        let mut setup = setup_started_on("the engine's own");
+        let make = setup.make_evaluator;
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (seen_by_make, record) = (Arc::clone(&seen), home.clone());
+        setup.make_evaluator = Box::new(move |desc, variant, threads, board| {
+            // What a start after a crash here would read; a copy, as reading clears the try.
+            let copy = record.join("copy");
+            let name = "kosumi-engine-backend-trials.json";
+            std::fs::create_dir_all(&copy).unwrap();
+            std::fs::copy(record.join(name), copy.join(name)).unwrap();
+            let after = Trials::open(&copy, "libraries".to_owned(), false);
+            lock(&seen_by_make).push(after.stopped(other.label()).is_some());
+            make(desc, variant, threads, board)
+        });
+        setup.trials = Some(open());
+        let request = small_request(2);
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut bench = new_bench(&setup, "b", &request, &stop, &mut |_| {}).unwrap();
+        // The engine's own backend has started before: closing the app must not rule it out.
+        assert!(bench.allocate(1).is_ok());
+        bench.variant.backend = other;
+        assert!(bench.allocate(1).is_ok());
+        assert_eq!(*lock(&seen), [false, true]);
+        // Ended, it is not held against it.
+        assert!(open().stopped(other.label()).is_none());
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! The literal port of KataGo 1.18.1's CUDA backend (`cpp/neuralnet/cudabackend.cpp`,
+//! The literal port of KataGo 1.19.0's CUDA backend (`cpp/neuralnet/cudabackend.cpp`,
 //! `cudaandrocmbackend.inc`, `cudaandrocmhelpers.inc` and `cudaflashmma.cuh`, the
 //! `KATAGO_GPU_CUDA` path).
 //!
@@ -6,73 +6,40 @@
 //! (`tools/build_cuda_ptx.py`); the host code that launches them is ported to Rust. Differences
 //! from KataGo are in DIFFERENCES.md: the configuration KataGo builds without cudnn_frontend
 //! and CUTLASS (`NO_CUDNN_SDPA`, `NO_CUTLASS_FUSED_FFN`); `cublasHgemm` read from cuBLAS by
-//! name; the compute handles kept in a pool, one for each server thread that runs at once.
+//! name.
 //!
-//! # Where this differs from KataGo on purpose: CUDA graphs
-//!
-//! KataGo launches every kernel, cuDNN call and cuBLAS call of the net at every evaluation.
-//! Each `cudnnConvolutionForward` costs about 58 µs of the CPU, so for b10c128 in a batch of
-//! 2, 1.4 ms of a 1.8 ms evaluation is the CPU launching cuDNN while the GPU waits (measured
-//! 2026-12-10 on an RTX 4070 Ti). An app searching with 4 threads has batches this
-//! small. Here each batch size's run of the net ([`Model::apply`]) is recorded once as a CUDA
-//! graph and replayed ([`ComputeHandle::run_net`]): the same layers, kernels and cuDNN and
-//! cuBLAS calls with the same arguments, launched at once. The outputs are the same to the bit
-//! (`recorded_runs_match_the_direct_run`). On Windows, b10c128 with 4 search threads went from
-//! 1086 visits/s (as KataGo's CUDA, 1103) to 5035, and tf3 from about 730 to 876.
-//!
-//! This replaced an earlier CUDA backend of this engine (its own kernels, CUDA graphs, im2col
-//! in place of cuDNN), which was faster than KataGo's for the same reason but did not follow
-//! KataGo's code; with graphs this port was faster than it at every thread count
-//! (DIFFERENCES.md, 2026-12-10). `KOSUMI_CUDA_NO_GRAPH=1` launches as KataGo does, to
-//! compare with it.
+//! Each batch size's run of the net is recorded as a CUDA graph and replayed ([`graph`]), as
+//! KataGo does in FP16 since 1.19.0. Each `cudnnConvolutionForward` costs about 58 µs of the CPU, so for
+//! small batches launching the layers one by one takes longer than the GPU's work.
 
 mod blas;
+mod graph;
 pub(crate) mod helpers;
 pub(crate) mod kernels;
 mod layers;
 mod transformer;
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::cell::Cell;
+use std::sync::{Arc, RwLockWriteGuard};
 
 use cudarc::driver::{CudaContext, CudaStream, PinnedHostSlice, result as drv, sys};
 
+use self::graph::ForwardGraphs;
+pub(crate) use self::helpers::MmaAccumulation;
 use self::layers::{
     CudaHandles, CudnnManager, DevBuf, Layout, Masks, PolicyHead, ScratchBuffers, Trunk, ValueHead,
     Workspace, check_buffer_size,
 };
 use super::backend::err;
-use super::backend::{Backend, BackendError, BatchPolicy, NetInput, NetOutput};
+use super::backend::{
+    self, BackendError, BatchPolicy, ContextParams, HandleParams, LoadedModel, LogSink,
+    ModelHeader, NetInput, NetOutput, WarmupConfig, WarmupPasses,
+};
 use super::desc::{Block, ModelDesc, ModelError};
 use super::inputs::MAX_BOARD_LEN;
+use super::tensor_limits;
 
 type Result<T> = std::result::Result<T, BackendError>;
-
-/// Whether `KOSUMI_CUDA_NO_GRAPH=1` asks to launch every kernel as KataGo does, without
-/// recording CUDA graphs (DIFFERENCES.md), to compare with KataGo.
-fn graphs_disabled() -> bool {
-    std::env::var("KOSUMI_CUDA_NO_GRAPH").is_ok_and(|v| v == "1")
-}
-
-/// How one batch size's run of the net is launched. Not in KataGo, which launches each
-/// kernel, cuDNN and cuBLAS call every time; cuDNN's calls alone take about 60 µs of the CPU
-/// each, more than the GPU's work on small batches (DIFFERENCES.md).
-enum NetRun {
-    /// Not run yet: run directly, which also allocates the scratch buffers the net needs.
-    Unrun,
-    /// Run once: record a graph at the next run.
-    RanOnce,
-    /// Replay the recorded graph.
-    Graph(Graph),
-    /// Recording failed, or graphs are disabled: run directly.
-    Direct,
-}
-
-/// A recorded run of the net.
-struct Graph(cudarc::driver::CudaGraph);
-
-// SAFETY: a graph is launched and dropped only by the compute handle that holds it, which one
-// thread at a time uses, binding the context to that thread first.
-unsafe impl Send for Graph {}
 
 /// The settings of KataGo's CUDA backend that the engine reads from the config. `None` is
 /// KataGo's `enabled_t::Auto`.
@@ -86,6 +53,10 @@ pub(crate) struct CudaSettings {
     pub(crate) use_1x1_matmul: Option<bool>,
     /// `cudaUseMmaAttention`.
     pub(crate) use_mma_attention: Option<bool>,
+    /// `cudaMmaAttentionFP16Accum`.
+    pub(crate) mma_accumulation: MmaAccumulation,
+    /// `cudaUseCudaGraphs`.
+    pub(crate) use_cuda_graphs: Option<bool>,
     /// `cudaFuseResidualNorm`.
     pub(crate) fuse_residual_norm: bool,
     /// `cudaCombineQKV`.
@@ -104,6 +75,8 @@ impl CudaSettings {
             nhwc: None,
             use_1x1_matmul: None,
             use_mma_attention: None,
+            mma_accumulation: MmaAccumulation::Fp16,
+            use_cuda_graphs: None,
             fuse_residual_norm: true,
             combine_qkv: true,
             require_exact_nn_len: false,
@@ -350,9 +323,6 @@ enum HostBuf {
     Pageable(Vec<f32>),
 }
 
-// SAFETY: the pinned memory is plain host memory, used by one thread at a time.
-unsafe impl Send for HostBuf {}
-
 impl HostBuf {
     /// KataGo `InputBuffers::mallocPinned`.
     fn new(ctx: &Arc<CudaContext>, len: usize) -> Self {
@@ -407,7 +377,7 @@ fn htod(stream: &CudaStream, dst: DevPtr, src: &[f32]) -> Result<()> {
         return Ok(());
     }
     // SAFETY: `dst` holds `src`'s length (KataGo's sizes); `src` lives until the stream is
-    // synchronized at the end of `get_output`.
+    // synchronized at the end of `run_batch`.
     unsafe { drv::memcpy_htod_async(dst, src, stream.cu_stream()) }.map_err(err)
 }
 
@@ -424,8 +394,10 @@ use self::helpers::DevPtr;
 
 /// KataGo `ComputeHandle` (CUDA), with its `InputBuffers`.
 struct ComputeHandle {
-    /// How each batch size, from 1, runs the net. Dropped before the buffers they use.
-    net_runs: Vec<NetRun>,
+    /// Dropped before the buffers they use.
+    graphs: ForwardGraphs,
+    /// KataGo `CudaHandles::isWarmup`.
+    is_warmup: bool,
     max_batch_size: usize,
     // Dropped in this order: the buffers, then the layers, then the handles they use.
     input_buffers: InputBuffers,
@@ -438,28 +410,60 @@ struct ComputeHandle {
     require_exact_nn_len: bool,
     nn_x_len: i32,
     nn_y_len: i32,
+    /// Dropped after all that was made on it.
+    context: Arc<Cuda>,
+    /// Taken when the handle is dropped, and dropped last, so that no other handle on the GPU
+    /// records a graph while the parts above are released.
+    capture_exclusion: Option<RwLockWriteGuard<'static, ()>>,
 }
 
 impl Drop for ComputeHandle {
     fn drop(&mut self) {
+        self.capture_exclusion = Some(graph::exclude_captures(self.context.gpu()));
         // Wait for work that may still use the buffers, as KataGo's destructor.
         let _ = self.handles.stream.synchronize();
     }
 }
 
+/// Until it is disarmed, takes the lock against recordings when dropped, for what is dropped after
+/// it. KataGo `ComputeHandle::ComputeHandle` `ReleaseOnFailure`.
+struct ExcludeCapturesOnFailure<'a> {
+    gpu: usize,
+    held: &'a Cell<Option<RwLockWriteGuard<'static, ()>>>,
+    armed: bool,
+}
+
+impl Drop for ExcludeCapturesOnFailure<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.held.set(Some(graph::exclude_captures(self.gpu)));
+        }
+    }
+}
+
 impl ComputeHandle {
     /// KataGo `NeuralNet::createComputeHandle` and `ComputeHandle::ComputeHandle`.
-    fn new(cuda: &Cuda, max_batch_size: usize) -> Result<Self> {
+    fn new(cuda: Arc<Cuda>, max_batch_size: usize) -> Result<Self> {
         let st = &cuda.settings;
         let desc = &cuda.desc;
-        let mut h = CudaHandles::new(&cuda.ctx)?;
+        check_max_batch_size_for_kernels(&cuda, max_batch_size)?;
+        // After an error, the parts already made are dropped in the reverse order of these
+        // declarations: first `on_failure`, which takes the lock, then they, then the lock.
+        let captures_held = Cell::new(None);
+        let (mut h, model, scratch, buffers);
+        let mut on_failure = ExcludeCapturesOnFailure {
+            gpu: cuda.gpu(),
+            held: &captures_held,
+            armed: true,
+        };
+        h = CudaHandles::new(&cuda.ctx)?;
         let (fp16, nhwc) = cuda.fp16_nhwc;
         h.use_1x1_matmul_mode = st.use_1x1_matmul;
         h.fuse_residual_norm = st.fuse_residual_norm;
         h.combine_qkv = st.combine_qkv;
-        let want_mma = st
-            .use_mma_attention
-            .unwrap_or(h.major_compute_capability >= 8);
+        h.mma_accumulation = st.mma_accumulation;
+        // Every GPU the kernels load on has compute capability 7.5, so the probe decides.
+        let want_mma = st.use_mma_attention.unwrap_or(true);
         h.mma_attention_enabled =
             want_mma && helpers::flash_attention_mma_supported(&h.kernels, &h.stream);
         if want_mma && !h.mma_attention_enabled && st.use_mma_attention == Some(true) {
@@ -471,24 +475,19 @@ impl ComputeHandle {
         let layout = Layout { fp16, nhwc };
         let lens = (cuda.nn_x_len, cuda.nn_y_len);
         // The evaluator gives NHWC inputs, KataGo's CUDA default (`cudaInputsUseNHWC`).
-        let model = Model::new(&h, desc, max, lens, true, layout)?;
-        let scratch = ScratchBuffers::new(&h.stream, max, cuda.nn_x_len, cuda.nn_y_len, fp16);
-        let buffers = Buffers::new(&h, &model, &scratch)?;
+        model = Model::new(&h, desc, max, lens, true, layout)?;
+        scratch = ScratchBuffers::new(&h.stream, max, cuda.nn_x_len, cuda.nn_y_len, fp16);
+        buffers = Buffers::new(&h, &model, &scratch)?;
         let xy = (cuda.nn_x_len * cuda.nn_y_len) as usize;
         let input_buffers = InputBuffers::new(&cuda.ctx, desc, max_batch_size, xy);
         // Synchronize after creating buffers and copying all the weights, just in case.
         h.stream.synchronize().map_err(err)?;
-        let no_graphs = graphs_disabled();
+        let graphs = cuda.forward_graphs(max_batch_size);
+        on_failure.armed = false;
+        drop(on_failure);
         Ok(Self {
-            net_runs: (0..max_batch_size)
-                .map(|_| {
-                    if no_graphs {
-                        NetRun::Direct
-                    } else {
-                        NetRun::Unrun
-                    }
-                })
-                .collect(),
+            graphs,
+            is_warmup: false,
             max_batch_size,
             input_buffers,
             buffers,
@@ -500,62 +499,15 @@ impl ComputeHandle {
             require_exact_nn_len: st.require_exact_nn_len,
             nn_x_len: cuda.nn_x_len,
             nn_y_len: cuda.nn_y_len,
+            context: cuda,
+            capture_exclusion: None,
         })
-    }
-
-    /// Runs the net on a batch of `n` (KataGo `Model::apply`), replaying a recorded graph
-    /// from the third run of each batch size: the first allocates the scratch buffers, the
-    /// second records the graph (and then launches it). A run that cannot be recorded is run
-    /// directly from then on.
-    fn run_net(
-        state: &mut NetRun,
-        m: &Model,
-        h: &CudaHandles,
-        scratch: &ScratchBuffers,
-        n: i32,
-        require_exact_nn_len: bool,
-        b: &Buffers,
-    ) -> Result<()> {
-        match state {
-            NetRun::Graph(g) => return g.0.launch().map_err(err),
-            NetRun::Direct => return m.apply(h, scratch, n, require_exact_nn_len, b),
-            NetRun::Unrun => {
-                m.apply(h, scratch, n, require_exact_nn_len, b)?;
-                *state = NetRun::RanOnce;
-                return Ok(());
-            }
-            NetRun::RanOnce => {}
-        }
-        // Thread-local: other threads' CUDA calls do not spoil the recording.
-        let mode = sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL;
-        let recorded = h.stream.begin_capture(mode).map_err(err).and_then(|()| {
-            scratch.set_recording(true);
-            let ran = m.apply(h, scratch, n, require_exact_nn_len, b);
-            scratch.set_recording(false);
-            let graph = h.stream.end_capture(sys::CUgraphInstantiate_flags(0));
-            ran?;
-            graph
-                .map_err(err)?
-                .ok_or_else(|| err("CUDA: an empty graph"))
-        });
-        match recorded {
-            Ok(graph) => {
-                graph.launch().map_err(err)?;
-                *state = NetRun::Graph(Graph(graph));
-                Ok(())
-            }
-            Err(_) => {
-                // Nothing ran while recording.
-                *state = NetRun::Direct;
-                m.apply(h, scratch, n, require_exact_nn_len, b)
-            }
-        }
     }
 
     /// KataGo `NeuralNet::getOutput`, from the inputs' copy into the host buffers to the
     /// reading of the outputs. The inputs arrive NHWC with their symmetry applied, and the
     /// outputs leave NHWC.
-    fn get_output(&mut self, input: &NetInput<'_>) -> Result<NetOutput> {
+    fn run_batch(&mut self, input: &NetInput<'_>) -> Result<NetOutput> {
         let n = input.batch;
         assert!(n > 0 && n <= self.max_batch_size);
         self.handles.ctx.bind_to_thread().map_err(err)?;
@@ -578,51 +530,35 @@ impl ComputeHandle {
         let h = &self.handles;
         let s = &*h.stream;
         let k = &h.kernels;
-        let ni = n as i32;
         let meta_bufs = b.input_meta.as_ref().zip(b.input_meta_float.as_ref());
-        if self.using_fp16 {
-            htod(s, b.input_float.ptr, &ib.user_input.slice()?[..n * ns])?;
-            htod(
-                s,
-                b.input_global_float.ptr,
-                &ib.user_input_global.slice()?[..n * ng],
-            )?;
-            if let Some((_, mf)) = meta_bufs {
-                htod(s, mf.ptr, &ib.user_input_meta.slice()?[..n * nm])?;
-            }
-            let i = |v: usize| v as i32;
-            helpers::copy_to_half(k, s, b.input_float.ptr, b.input.ptr, i(ns) * ni)?;
-            helpers::copy_to_half(
-                k,
-                s,
-                b.input_global_float.ptr,
-                b.input_global.ptr,
-                i(ng) * ni,
-            )?;
-            if let Some((mh, mf)) = meta_bufs {
-                helpers::copy_to_half(k, s, mf.ptr, mh.ptr, i(nm) * ni)?;
-            }
+        let (input_to, global_to) = if self.using_fp16 {
+            (&b.input_float, &b.input_global_float)
         } else {
-            htod(s, b.input.ptr, &ib.user_input.slice()?[..n * ns])?;
-            htod(
-                s,
-                b.input_global.ptr,
-                &ib.user_input_global.slice()?[..n * ng],
-            )?;
-            if let Some((mh, _)) = meta_bufs {
-                htod(s, mh.ptr, &ib.user_input_meta.slice()?[..n * nm])?;
-            }
+            (&b.input, &b.input_global)
+        };
+        htod(s, input_to.ptr, &ib.user_input.slice()?[..n * ns])?;
+        htod(s, global_to.ptr, &ib.user_input_global.slice()?[..n * ng])?;
+        if let Some((mh, mf)) = meta_bufs {
+            let meta_to = if self.using_fp16 { mf } else { mh };
+            htod(s, meta_to.ptr, &ib.user_input_meta.slice()?[..n * nm])?;
         }
 
-        Self::run_net(
-            &mut self.net_runs[n - 1],
-            m,
-            h,
-            &self.scratch,
-            ni,
-            self.require_exact_nn_len,
-            b,
-        )?;
+        // What runs on the device, the same for every batch of `n`.
+        let forward = || -> Result<()> {
+            if self.using_fp16 {
+                let to_half = |from: &DevBuf, to: &DevBuf, elts: usize| {
+                    helpers::copy_to_half(k, s, from.ptr, to.ptr, (elts * n) as i32)
+                };
+                to_half(&b.input_float, &b.input, ns)?;
+                to_half(&b.input_global_float, &b.input_global, ng)?;
+                if let Some((mh, mf)) = meta_bufs {
+                    to_half(mf, mh, nm)?;
+                }
+            }
+            m.apply(h, &self.scratch, n as i32, self.require_exact_nn_len, b)
+        };
+        self.graphs
+            .run(&h.stream, &self.scratch, n, self.is_warmup, forward)?;
 
         let np = m.num_policy_channels as usize;
         let nv = m.num_value_channels as usize;
@@ -655,18 +591,7 @@ impl ComputeHandle {
         let policy = if self.using_nhwc {
             policy_src.to_vec()
         } else {
-            let mut out = vec![0.0; policy_src.len()];
-            for (row, src) in out
-                .chunks_exact_mut(np * xy)
-                .zip(policy_src.chunks_exact(np * xy))
-            {
-                for c in 0..np {
-                    for i in 0..xy {
-                        row[i * np + c] = src[c * xy + i];
-                    }
-                }
-            }
-            out
+            nchw_to_nhwc(policy_src, np, xy)
         };
         Ok(NetOutput {
             policy,
@@ -678,35 +603,128 @@ impl ComputeHandle {
     }
 }
 
-/// KataGo's CUDA backend: the device's context, and a compute handle for each server thread
-/// that runs at once.
-pub(crate) struct Cuda {
-    // Dropped before the context.
-    handles: Mutex<Vec<ComputeHandle>>,
+/// The rows of `src`, each of `channels` planes of `xy` positions, with the channels last.
+fn nchw_to_nhwc(src: &[f32], channels: usize, xy: usize) -> Vec<f32> {
+    let mut out = vec![0.0; src.len()];
+    let row = channels * xy;
+    for (to, from) in out.chunks_exact_mut(row).zip(src.chunks_exact(row)) {
+        for c in 0..channels {
+            for i in 0..xy {
+                to[i * channels + c] = from[c * xy + i];
+            }
+        }
+    }
+    out
+}
+
+/// A model to run on KataGo's CUDA backend.
+pub(crate) struct CudaModel {
+    desc: Arc<ModelDesc>,
+    settings: CudaSettings,
+}
+
+impl CudaModel {
+    /// `desc` with scale 8 applied to it, as KataGo's `LoadedModel` does.
+    ///
+    /// # Errors
+    ///
+    /// Scale 8 cannot be applied to the model.
+    pub(crate) fn new(
+        mut desc: ModelDesc,
+        settings: CudaSettings,
+    ) -> std::result::Result<Self, ModelError> {
+        desc.apply_scale8_to_reduce_activations()?;
+        Ok(Self {
+            desc: Arc::new(desc),
+            settings,
+        })
+    }
+}
+
+impl LoadedModel for CudaModel {
+    fn desc(&self) -> &ModelDesc {
+        &self.desc
+    }
+
+    fn create_context(
+        &self,
+        params: &ContextParams,
+    ) -> std::result::Result<Arc<dyn backend::ComputeContext>, ModelError> {
+        Ok(Arc::new(Cuda::new(self, params)?))
+    }
+}
+
+/// KataGo `ComputeContext` (CUDA): the device's context, and what each server thread's handle
+/// is made from.
+struct Cuda {
     ctx: Arc<CudaContext>,
     desc: Arc<ModelDesc>,
+    header: ModelHeader,
     settings: CudaSettings,
     nn_x_len: i32,
     nn_y_len: i32,
     fp16_nhwc: (bool, bool),
     device_name: String,
-    max_batch_size: Mutex<usize>,
+    /// The major and minor compute capability.
+    compute_capability: (i32, i32),
+    log: LogSink,
+}
+
+/// KataGo 1.19.0 `checkMaxBatchSizeForKernels`: refuses, before anything is built, a batch size
+/// whose tensors the kernels cannot index. The attention bias has the positions squared for each
+/// batch element.
+fn check_max_batch_size_for_kernels(cuda: &Cuda, max_batch_size: usize) -> Result<()> {
+    let positions = i64::from(cuda.nn_x_len) * i64::from(cuda.nn_y_len);
+    let mut channels = i64::from(tensor_limits::max_channels_per_position(
+        &cuda.desc,
+        tensor_limits::Projections::Separate,
+    ));
+    if Block::contain_transformer_recursive(&cuda.desc.trunk.blocks) {
+        channels = channels.max(positions);
+    }
+    tensor_limits::check_max_batch_size_fits(
+        "CUDA",
+        &format!("its widest activation tensor, with {channels} values per board position,"),
+        max_batch_size,
+        positions * channels,
+        tensor_limits::MAX_ELEMENTS_INT32_INDEXED,
+    )
 }
 
 impl Cuda {
-    /// Starts CUDA on the configured device for `desc`, to which scale 8 has been applied as
-    /// KataGo's `LoadedModel` does.
+    /// The device's number, KataGo's `gpuIdxForThisThread` with -1 as 0.
+    fn gpu(&self) -> usize {
+        usize::try_from(self.settings.gpu_idx).unwrap_or(0)
+    }
+
+    /// The graphs of a new handle, as `cudaUseCudaGraphs` asks. KataGo uses them in FP16 only;
+    /// here FP32 nets have them too, which makes small batches much faster (DIFFERENCES.md).
+    fn forward_graphs(&self, max_batch_size: usize) -> ForwardGraphs {
+        let log = Arc::clone(&self.log);
+        let by_default = graph::on_by_default(self.compute_capability);
+        if self.settings.use_cuda_graphs.unwrap_or(by_default) {
+            log(&format!(
+                "Cuda backend: using CUDA graphs for forward passes at batch sizes up to {}",
+                graph::MAX_CAPTURED_BATCH_SIZE
+            ));
+            return ForwardGraphs::new(max_batch_size, self.gpu(), log);
+        }
+        if self.settings.use_cuda_graphs.is_none() {
+            log(
+                "Cuda backend: not using CUDA graphs, off by default on RTX 30xx or other compute capability 8.6 GPUs due to rare crashes when running concurrently with other GPU use (set cudaUseCudaGraphs = true to enable them)",
+            );
+        }
+        ForwardGraphs::disabled(log)
+    }
+
+    /// Starts CUDA on the configured device for `model`.
     ///
     /// # Errors
     ///
     /// The CUDA libraries or the device could not be started, or the settings ask for what
     /// the device cannot do.
-    pub(crate) fn new(
-        desc: &ModelDesc,
-        nn_x_len: usize,
-        nn_y_len: usize,
-        settings: CudaSettings,
-    ) -> std::result::Result<Self, ModelError> {
+    fn new(model: &CudaModel, params: &ContextParams) -> std::result::Result<Self, ModelError> {
+        let CudaModel { desc, settings } = model;
         // A missing library makes cudarc panic when it is first called.
         // SAFETY: each only tries to load its library.
         let present = unsafe {
@@ -736,35 +754,20 @@ impl Cuda {
         let (major, minor) = ctx
             .compute_capability()
             .map_err(|e| ModelError(e.to_string()))?;
-        let fp16_nhwc = fp16_and_nhwc(&settings, desc, major, minor)?;
+        let fp16_nhwc = fp16_and_nhwc(settings, desc, major, minor)?;
         let device_name = ctx.name().map_err(|e| ModelError(e.to_string()))?;
         Ok(Self {
-            handles: Mutex::new(Vec::new()),
             ctx,
-            desc: Arc::new(desc.clone()),
-            settings,
-            nn_x_len: nn_x_len as i32,
-            nn_y_len: nn_y_len as i32,
+            desc: Arc::clone(desc),
+            header: desc.as_ref().into(),
+            settings: settings.clone(),
+            nn_x_len: params.nn_x_len as i32,
+            nn_y_len: params.nn_y_len as i32,
             fp16_nhwc,
             device_name,
-            max_batch_size: Mutex::new(1),
+            compute_capability: (major, minor),
+            log: Arc::clone(&params.log),
         })
-    }
-
-    fn take_handle(&self, batch: usize) -> Result<ComputeHandle> {
-        let wanted = (*self
-            .max_batch_size
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner))
-        .max(batch);
-        let mut handles = self.handles.lock().unwrap_or_else(PoisonError::into_inner);
-        while let Some(h) = handles.pop() {
-            if h.max_batch_size >= batch {
-                return Ok(h);
-            }
-        }
-        drop(handles);
-        ComputeHandle::new(self, wanted)
     }
 }
 
@@ -806,7 +809,7 @@ fn fp16_and_nhwc(
     Ok((fp16, nhwc))
 }
 
-impl Backend for Cuda {
+impl backend::ComputeContext for Cuda {
     fn name(&self) -> &'static str {
         "CUDA"
     }
@@ -822,42 +825,55 @@ impl Backend for Cuda {
         BatchPolicy::Dynamic
     }
 
-    fn prepare(&self, max_batch_size: usize) -> Result<()> {
-        *self
-            .max_batch_size
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = max_batch_size;
-        // Made now, as KataGo makes each server thread's handle when the thread starts.
-        let handle = self.take_handle(max_batch_size)?;
-        self.handles
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(handle);
-        Ok(())
+    fn model_header(&self) -> &ModelHeader {
+        &self.header
     }
 
-    fn apply(&self, input: &NetInput<'_>) -> Result<NetOutput> {
+    fn create_handle(
+        self: Arc<Self>,
+        params: &HandleParams,
+    ) -> Result<Box<dyn backend::ComputeHandle>> {
+        Ok(Box::new(ComputeHandle::new(self, params.max_batch_size)?))
+    }
+}
+
+impl backend::ComputeHandle for ComputeHandle {
+    fn is_using_fp16(&self) -> bool {
+        self.using_fp16
+    }
+
+    /// KataGo 1.19.0 `getWarmupConfig` without cuDNN's attention. A warmup run is the first run of
+    /// its batch size, and an ordinary one after it records the graph, so that no timed run does.
+    fn warmup_config(&self) -> WarmupConfig {
+        let graphs = self.graphs.max_batch_size();
+        let passes = |warmup_mode, ordinary| WarmupPasses {
+            warmup_mode_max_batch_size: warmup_mode,
+            ordinary_max_batch_size: ordinary,
+        };
+        WarmupConfig {
+            normal: passes(1, 0),
+            for_timing: passes(graphs.max(1), graphs),
+        }
+    }
+
+    fn set_is_warmup(&mut self, is_warmup: bool) -> bool {
+        std::mem::replace(&mut self.is_warmup, is_warmup)
+    }
+
+    fn get_output(&mut self, input: &NetInput<'_>) -> Result<NetOutput> {
         if input.x_len != self.nn_x_len as usize || input.y_len != self.nn_y_len as usize {
             return Err(BackendError(format!(
                 "CUDA backend: the net runs at {}x{}, not {}x{}",
                 self.nn_x_len, self.nn_y_len, input.x_len, input.y_len
             )));
         }
-        let mut handle = self.take_handle(input.batch)?;
-        let out = handle.get_output(input);
-        // A handle whose run failed is dropped rather than reused.
-        if out.is_ok() {
-            self.handles
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push(handle);
-        }
-        out
+        self.run_batch(input)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::backend::ComputeHandle as _;
     use super::*;
 
     /// The first run of a batch size (direct), the second (recorded, then launched) and the
@@ -869,10 +885,16 @@ mod tests {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let model = root.join("reference/model/kata1-b10c128-s1141046784-d204142634.txt.gz");
         let desc = ModelDesc::load(&model).unwrap();
-        let cuda = Cuda::new(&desc, 19, 19, CudaSettings::new(Some(true))).unwrap();
-        cuda.prepare(4).unwrap();
         let c = desc.num_input_channels as usize;
         let g = desc.num_input_global_channels as usize;
+        let settings = CudaSettings {
+            // Also where they are off by default.
+            use_cuda_graphs: Some(true),
+            ..CudaSettings::new(Some(true))
+        };
+        let model = CudaModel::new(desc, settings).unwrap();
+        let cuda = Arc::new(Cuda::new(&model, &ContextParams::unlogged(19)).unwrap());
+        let mut handle = ComputeHandle::new(cuda, 4).unwrap();
         for batch in [1, 3] {
             let mut spatial = vec![0.0f32; batch * 361 * c];
             for (i, v) in spatial.iter_mut().enumerate() {
@@ -888,17 +910,33 @@ mod tests {
                 global: &global,
                 meta: None,
             };
-            let runs: Vec<NetOutput> = (0..3).map(|_| cuda.apply(&input).unwrap()).collect();
+            let runs: Vec<NetOutput> = (0..3).map(|_| handle.run_batch(&input).unwrap()).collect();
             for run in &runs[1..] {
                 assert_eq!(run.policy, runs[0].policy, "batch {batch}");
                 assert_eq!(run.value, runs[0].value, "batch {batch}");
                 assert_eq!(run.ownership, runs[0].ownership, "batch {batch}");
             }
-            let handles = cuda.handles.lock().unwrap();
             assert!(
-                matches!(handles[0].net_runs[batch - 1], NetRun::Graph(_)),
+                handle.graphs.is_recorded(batch),
                 "batch {batch} was not recorded"
             );
         }
+        let positions = 2;
+        let input = NetInput {
+            batch: positions,
+            x_len: 19,
+            y_len: 19,
+            spatial: &vec![1.0f32; positions * 361 * c],
+            global: &vec![0.0f32; positions * g],
+            meta: None,
+        };
+        assert!(!handle.set_is_warmup(true));
+        for _ in 0..3 {
+            handle.run_batch(&input).unwrap();
+        }
+        assert!(!handle.graphs.is_recorded(positions), "a warmup run");
+        assert!(handle.set_is_warmup(false));
+        handle.run_batch(&input).unwrap();
+        assert!(handle.graphs.is_recorded(positions), "the first run after");
     }
 }

@@ -1,4 +1,4 @@
-//! Writes a model as an ONNX graph, as KataGo 1.18.1 does for its TensorRT backend
+//! Writes a model as an ONNX graph, as KataGo 1.19.0 does for its TensorRT backend
 //! (`cpp/neuralnet/onnxmodelbuilder.cpp` `OnnxModelBuilder::build`), so that TensorRT builds
 //! the same network from it. Only writing; KataGo's reading of `.onnx` model files is not
 //! needed (`DIFFERENCES.md`).
@@ -7,6 +7,7 @@ mod graph;
 mod info;
 mod proto;
 
+use std::collections::HashSet;
 use std::path::Path;
 
 use super::desc::{Block, ModelDesc, ModelError, TrunkTip};
@@ -48,6 +49,10 @@ pub struct OnnxModel {
     pub trunk_tip_and_head_node_names: Vec<String>,
     /// The square, reduce and square-root nodes of the RMS norms, kept in f32.
     pub rms_norm_node_names: Vec<String>,
+    /// The nodes that multiply an activation by the mask, without those kept in f32 above.
+    /// Not in KataGo, which leaves their precision to TensorRT: an fp16 engine runs them in
+    /// fp16 (`nn::trt`, DIFFERENCES.md). Empty when the graph does no masking.
+    pub mask_node_names: Vec<String>,
 }
 
 /// Loads a model file and writes it as an ONNX graph.
@@ -416,8 +421,21 @@ pub(crate) fn build(
         e.str(1, k).str(2, v);
         model.msg(14, &e);
     }
+    let kept_in_f32: HashSet<&str> = b
+        .trunk_tip_and_head
+        .iter()
+        .chain(&b.rms_norm)
+        .map(String::as_str)
+        .collect();
+    let mask_node_names = b
+        .mask_nodes
+        .iter()
+        .filter(|n| !kept_in_f32.contains(n.as_str()))
+        .cloned()
+        .collect();
     Ok(OnnxModel {
         bytes: model.0,
+        mask_node_names,
         trunk_tip_and_head_node_names: b.trunk_tip_and_head,
         rms_norm_node_names: b.rms_norm,
     })
@@ -581,6 +599,69 @@ mod tests {
         assert_eq!(export(&b10c128(), &p).unwrap().bytes, m.bytes);
     }
 
+    /// The mask nodes named for fp16 are the trunk's, each a node of the graph, and none is one
+    /// of those kept in f32.
+    #[test]
+    fn names_the_mask_nodes_outside_the_f32_nodes() {
+        let p = OnnxParams {
+            x_len: 19,
+            y_len: 19,
+            require_exact_nn_len: false,
+            transformer_nhwc: true,
+            scale8: true,
+        };
+        let m = export(&b10c128(), &p).unwrap();
+        // Two for each of the 10 blocks, one more for each of the 2 with global pooling.
+        assert_eq!(m.mask_node_names.len(), 22);
+        for name in &m.mask_node_names {
+            assert!(contains(&m.bytes, name), "{name}");
+            assert!(!m.trunk_tip_and_head_node_names.contains(name), "{name}");
+            assert!(!m.rms_norm_node_names.contains(name), "{name}");
+        }
+        assert!(m.mask_node_names.iter().any(|n| n == "rconv5/gpool/mask"));
+        // The heads' masks stay with the f32 nodes.
+        let head_mask = "policyhead/p1/mask".to_owned();
+        assert!(m.trunk_tip_and_head_node_names.contains(&head_mask));
+        assert!(!m.mask_node_names.contains(&head_mask));
+    }
+
+    /// A trunk tip normalized over the whole board takes its input masked, unless every board
+    /// fills the net.
+    #[test]
+    fn a_spatial_rms_norm_masks_its_input() {
+        use crate::nn::desc::{RmsNormLayerDesc, TrunkTip};
+        let mut desc = ModelDesc::load(&b10c128()).unwrap();
+        desc.trunk.trunk_tip_activation.activation = crate::nn::desc::Activation::Identity;
+        let mut graph = |spatial, require_exact_nn_len| {
+            desc.trunk.trunk_tip = TrunkTip::RmsNorm(RmsNormLayerDesc {
+                name: "tip".to_owned(),
+                num_channels: 128,
+                epsilon: 1e-6,
+                spatial,
+                gamma: vec![1.0; 128],
+                beta: vec![0.0; 128],
+            });
+            let p = OnnxParams {
+                x_len: 19,
+                y_len: 19,
+                require_exact_nn_len,
+                transformer_nhwc: false,
+                scale8: false,
+            };
+            build(&desc, "", &p, false).unwrap()
+        };
+        let masked = graph(true, false);
+        assert!(contains(&masked.bytes, "tip/inmask"));
+        assert!(!contains(&masked.bytes, "tip/sqmask"));
+        // The mask runs in fp32 with the sum, as KataGo's.
+        let pinned = |name: &str| masked.rms_norm_node_names.iter().any(|n| n == name);
+        assert!(pinned("tip/inmask") && pinned("tip/sq"));
+        assert!(!pinned("tip/normed"));
+        for (spatial, exact) in [(true, true), (false, false)] {
+            assert!(!contains(&graph(spatial, exact).bytes, "tip/inmask"));
+        }
+    }
+
     #[test]
     fn writes_an_exact_graph_without_masking() {
         let p = OnnxParams {
@@ -592,6 +673,7 @@ mod tests {
         };
         let m = export(&b10c128(), &p).unwrap();
         assert!(m.rms_norm_node_names.is_empty());
+        assert!(m.mask_node_names.is_empty());
         assert!(!contains(&m.bytes, "/mask"));
         assert!(!contains(&m.bytes, "InputMask/sum"));
         assert!(contains(&m.bytes, "InputMask/scale"));

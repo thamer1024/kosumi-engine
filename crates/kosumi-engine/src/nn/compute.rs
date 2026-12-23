@@ -1,13 +1,13 @@
 //! One forward pass of the net on the CPU, in 32-bit floats.
 //!
-//! Follows KataGo 1.18.1 `cpp/neuralnet/eigenbackend.cpp`: the same layers in the same order,
+//! Follows KataGo 1.19.0 `cpp/neuralnet/eigenbackend.cpp`: the same layers in the same order,
 //! with every tensor laid out NHWC (`[batch][y][x][channel]`), which is the memory order of
-//! KataGo's column-major `(channel, x, y, batch)` tensors. 3×3 and 5×5 convolutions use
-//! KataGo's Winograd tiles; other sizes one matrix multiply over image patches, as KataGo's
-//! `extract_image_patches`. The matrix multiplies are the `gemm` crate's, not Eigen's.
+//! KataGo's column-major `(channel, x, y, batch)` tensors. The arithmetic is in
+//! [`super::cpu_kernels`].
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use super::desc::{
     Activation, ActivationLayerDesc, BatchNormLayerDesc, Block, ConvLayerDesc, MatBiasLayerDesc,
@@ -15,78 +15,64 @@ use super::desc::{
     TrunkTip, ValueHeadDesc,
 };
 
-use super::backend::{Backend, BackendError, BatchPolicy, NetInput, NetOutput};
+use super::backend::{
+    self, BackendError, BatchPolicy, ContextParams, HandleParams, LoadedModel, ModelHeader,
+    NetInput, NetOutput, SharedHandle,
+};
 
+use super::aligned::AlignedBuf;
+use super::cpu_kernels::{self, Act, Isa, Output};
+use super::packed::PackedMatrices;
+pub use super::packed::WeightPrecision;
+
+/// Runs `$body` with `$A` the kernel of `$activation`, chosen once for a whole layer.
+macro_rules! with_activation {
+    ($activation:expr, |$A:ident| $body:expr) => {
+        match $activation {
+            Activation::Identity => {
+                type $A = cpu_kernels::Identity;
+                $body
+            }
+            Activation::Relu => {
+                type $A = cpu_kernels::Relu;
+                $body
+            }
+            Activation::Mish => {
+                type $A = cpu_kernels::Mish;
+                $body
+            }
+            Activation::Silu => {
+                type $A = cpu_kernels::Silu;
+                $body
+            }
+            Activation::MishScale8 => {
+                type $A = cpu_kernels::MishScale8;
+                $body
+            }
+        }
+    };
+}
+
+#[path = "conv.rs"]
+mod conv;
 #[path = "transformer.rs"]
 pub(crate) mod transformer;
 
+use conv::ConvLayer;
 use transformer::{AttentionBlock, FfnBlock, RmsNorm};
-
-/// `dst = lhs × rhs` (or `dst += lhs × rhs` when `accumulate`), all row-major: `lhs` is
-/// `m × k`, `rhs` is `k × n` and `dst` is `m × n`.
-fn mat_mul(
-    m: usize,
-    n: usize,
-    k: usize,
-    lhs: &[f32],
-    rhs: &[f32],
-    dst: &mut [f32],
-    accumulate: bool,
-) {
-    assert!(
-        lhs.len() >= m * k && rhs.len() >= k * n && dst.len() >= m * n,
-        "matrix sizes"
-    );
-    if m == 0 || n == 0 {
-        return;
-    }
-    if k == 0 {
-        if !accumulate {
-            dst[..m * n].fill(0.0);
-        }
-        return;
-    }
-    let (rs_dst, rs_lhs, rs_rhs) = (n as isize, k as isize, n as isize);
-    // SAFETY: the assert above keeps every element `gemm` touches, row `i < m` at `i * rs` and
-    // column `j` at `j * 1`, inside the slices; `dst` does not alias `lhs` or `rhs` because it is
-    // borrowed mutably.
-    unsafe {
-        gemm::gemm(
-            m,
-            n,
-            k,
-            dst.as_mut_ptr(),
-            1,
-            rs_dst,
-            accumulate,
-            lhs.as_ptr(),
-            1,
-            rs_lhs,
-            rhs.as_ptr(),
-            1,
-            rs_rhs,
-            1.0,
-            1.0,
-            false,
-            false,
-            false,
-            gemm::Parallelism::None,
-        );
-    }
-}
 
 thread_local! {
     /// The scratch buffers of the thread that runs the net, by length. KataGo
     /// `SimpleAllocator` in `ScratchBuffers`, one per `ComputeHandle`; here one per thread,
     /// since the evaluations run on the threads that ask for them.
-    static SCRATCH: RefCell<HashMap<usize, Vec<Vec<f32>>>> = RefCell::new(HashMap::new());
+    static SCRATCH: RefCell<HashMap<usize, Vec<AlignedBuf>>> = RefCell::new(HashMap::new());
 }
 
 /// A scratch buffer taken from this thread's [`SCRATCH`] and put back when dropped. KataGo
 /// `SizedBuf` (`cpp/core/simpleallocator.h`): reused buffers keep their old contents, so
 /// whoever takes one writes all of it.
 struct SizedBuf {
-    buf: Vec<f32>,
+    buf: AlignedBuf,
 }
 
 impl SizedBuf {
@@ -94,7 +80,7 @@ impl SizedBuf {
     fn new(size: usize) -> Self {
         let buf = SCRATCH
             .with(|s| s.borrow_mut().get_mut(&size).and_then(Vec::pop))
-            .unwrap_or_else(|| vec![0.0; size]);
+            .unwrap_or_else(|| AlignedBuf::zeroed(size));
         Self { buf }
     }
 }
@@ -144,78 +130,6 @@ struct Mask {
     sum: Vec<f32>,
 }
 
-/// KataGo `ActivationLayer`, applied to one value.
-fn activate(x: f32, activation: Activation) -> f32 {
-    match activation {
-        Activation::Identity => x,
-        Activation::Relu => x.max(0.0),
-        Activation::Mish => mish(x),
-        Activation::Silu => silu(x),
-        Activation::MishScale8 => mish(8.0 * x) / 8.0,
-    }
-}
-
-/// Mish, `x tanh(ln(1 + e^x))`. KataGo's Eigen backend computes it as written, with Eigen's
-/// vectorized `exp`, `log1p` and `tanh`; here `tanh(ln(1 + e^x))` is `n / (n + 2)` with
-/// `n = e^x (e^x + 2)`, the same value from one [`exp_approx`], so that a loop of it is
-/// vectorized (DIFFERENCES.md). `x` is capped at 20 as KataGo caps it, where the factor is 1.
-fn mish(x: f32) -> f32 {
-    let e = exp_approx(x.min(20.0));
-    let n = e * (e + 2.0);
-    x * (n / (n + 2.0))
-}
-
-/// SiLU, `x / (1 + e^-x)`. KataGo `ActivationLayer`, with [`exp_approx`] as in [`mish`].
-fn silu(x: f32) -> f32 {
-    x / (exp_approx(-x) + 1.0)
-}
-
-/// `e^x` in plain arithmetic, so that loops of it are vectorized where `f32::exp` is a call
-/// per value (as `mul_add` would be without FMA in the target). Eigen 3.4 `pexp_float` (`GenericPacketMathFunctions.h`), which KataGo's Eigen
-/// backend uses: `x = m ln 2 + r`, Cephes' polynomial for `e^r`, scaled by `2^m`. Inputs are
-/// clamped to [-87, 88], where `2^m` stays a normal float; `e^-87` is about 1.6e-38.
-fn exp_approx(x: f32) -> f32 {
-    const LN2_HI: f32 = 0.693_359_4;
-    const LN2_LO: f32 = -2.121_944_4e-4;
-    const P: [f32; 6] = [
-        1.987_569_1e-4,
-        1.398_199_9e-3,
-        8.333_452e-3,
-        4.166_579_6e-2,
-        1.666_666_5e-1,
-        // Cephes' 5.0000001201e-1, which is 0.5 in 32 bits.
-        0.5,
-    ];
-    // Adding 1.5 × 2^23 rounds to an integer, which then sits in the low bits.
-    const ROUND: f32 = 12_582_912.0;
-    let x = x.clamp(-87.0, 88.0);
-    let shifted = x * std::f32::consts::LOG2_E + ROUND;
-    let m = shifted - ROUND;
-    let r = (x - m * LN2_HI) - m * LN2_LO;
-    let y = P[1..].iter().fold(P[0], |y, &p| y * r + p);
-    let y = y * (r * r) + r + 1.0;
-    #[expect(
-        clippy::cast_sign_loss,
-        reason = "m + 127 is in 1..=254 after the clamp"
-    )]
-    let scale = f32::from_bits(
-        ((shifted.to_bits().wrapping_sub(ROUND.to_bits()) as i32 + 127) as u32) << 23,
-    );
-    y * scale
-}
-
-/// How the weights of the convolutions and matrix multiplies are held. The computation is
-/// in 32-bit floats either way. KataGo's Eigen backend has only 32-bit floats; its GPU
-/// backends' `useFP16` also computes in 16 bits (`DIFFERENCES.md`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum WeightPrecision {
-    /// 32-bit floats, as in the model file.
-    #[default]
-    F32,
-    /// 16-bit floats, half the memory, widened to 32 bits for each multiply.
-    F16,
-}
-
 /// How the CPU net holds its weights and computes its convolutions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct LayerOptions {
@@ -225,392 +139,6 @@ pub(crate) struct LayerOptions {
     /// weights four times the size), or else with image patches (`eigenUseWinograd`,
     /// DIFFERENCES.md).
     pub(crate) winograd: bool,
-}
-
-/// A layer's weights, in the precision they are held in.
-enum Weights {
-    F32(Vec<f32>),
-    F16(Vec<half::f16>),
-}
-
-thread_local! {
-    /// Room to widen 16-bit weights into, reused between layers on each thread.
-    static WIDENED: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
-impl Weights {
-    fn new(weights: Vec<f32>, p: WeightPrecision) -> Self {
-        match p {
-            WeightPrecision::F32 => Self::F32(weights),
-            WeightPrecision::F16 => {
-                Self::F16(weights.iter().map(|&w| half::f16::from_f32(w)).collect())
-            }
-        }
-    }
-
-    /// Calls `f` with the weights as 32-bit floats.
-    fn with_f32<R>(&self, f: impl FnOnce(&[f32]) -> R) -> R {
-        match self {
-            Self::F32(w) => f(w),
-            Self::F16(w) => WIDENED.with(|cell| {
-                // Taken out of the cell, so that a call inside `f` finds it empty and does
-                // not borrow it twice.
-                let mut buf = cell.take();
-                buf.clear();
-                buf.extend(w.iter().map(|x| x.to_f32()));
-                let result = f(&buf);
-                cell.replace(buf);
-                result
-            }),
-        }
-    }
-}
-
-/// The side of KataGo's Winograd input tiles. KataGo 1.18.1 `eigenbackend.cpp`
-/// `ConvLayer`, `inTileXSize` and `inTileYSize`.
-const IN_TILE: usize = 6;
-/// The points of one input tile.
-const IN_TILE_AREA: usize = IN_TILE * IN_TILE;
-
-/// A convolution with zero padding. KataGo `ConvLayer`.
-struct ConvLayer {
-    conv_y_size: usize,
-    conv_x_size: usize,
-    in_channels: usize,
-    out_channels: usize,
-    kernel: ConvKernel,
-}
-
-/// The weights of a convolution, in the form its computation takes.
-enum ConvKernel {
-    /// Ordered y, x, in channel, out channel: a `(y x ic) × oc` matrix. KataGo
-    /// `imagePatchKernel`.
-    Patches(Weights),
-    /// For 3×3 and 5×5: the Winograd-transformed weights, ordered tile point, in channel, out
-    /// channel: 36 `ic × oc` matrices. KataGo `winogradKernel`.
-    Winograd(Weights),
-}
-
-/// KataGo `transform3x3_6` in `ConvLayer::ConvLayer`: the weight transform of a 3×3
-/// convolution into 6×6 tiles, on one row or column.
-fn transform3x3_6(a: &mut [f32; IN_TILE]) {
-    let (z0, z1, z2) = (a[0], a[1], a[2]);
-    let (d0, d1, d2) = (f64::from(z0), f64::from(z1), f64::from(z2));
-    a[0] = 0.25 * z0;
-    a[1] = ((1.0 / 6.0) * f64::from(-z0 - z1 - z2)) as f32;
-    a[2] = ((1.0 / 6.0) * f64::from(-z0 + z1 - z2)) as f32;
-    a[3] = ((1.0 / 24.0) * (d0 + 2.0 * d1 + 4.0 * d2)) as f32;
-    a[4] = ((1.0 / 24.0) * (d0 - 2.0 * d1 + 4.0 * d2)) as f32;
-    a[5] = z2;
-}
-
-/// KataGo `transform5x5_6` in `ConvLayer::ConvLayer`: the same for a 5×5 convolution.
-fn transform5x5_6(a: &mut [f32; IN_TILE]) {
-    let (z0, z1, z2, z3, z4) = (a[0], a[1], a[2], a[3], a[4]);
-    let [d0, d1, d2, d3, d4] = [z0, z1, z2, z3, z4].map(f64::from);
-    a[0] = 0.25 * z0;
-    a[1] = ((1.0 / 6.0) * f64::from(-z0 - z1 - z2 - z3 - z4)) as f32;
-    a[2] = ((1.0 / 6.0) * f64::from(-z0 + z1 - z2 + z3 - z4)) as f32;
-    a[3] = ((1.0 / 24.0) * (d0 + 2.0 * d1 + 4.0 * d2 + 8.0 * d3 + 16.0 * d4)) as f32;
-    a[4] = ((1.0 / 24.0) * (d0 - 2.0 * d1 + 4.0 * d2 - 8.0 * d3 + 16.0 * d4)) as f32;
-    a[5] = z4;
-}
-
-/// Six disjoint channel vectors of a tile: the `channels`-long pieces `first`,
-/// `first + step`, ... of `tile`.
-fn six_rows(tile: &mut [f32], channels: usize, first: usize, step: usize) -> [&mut [f32]; IN_TILE] {
-    let mut rows = tile.chunks_exact_mut(channels).skip(first).step_by(step);
-    std::array::from_fn(|_| rows.next().expect("six rows in a tile"))
-}
-
-/// KataGo `ConvLayer::apply`'s input transform of six points, for every channel.
-fn winograd_in(t: [&mut [f32]; IN_TILE]) {
-    let [t0, t1, t2, t3, t4, t5] = t;
-    for (((((t0, t1), t2), t3), t4), t5) in t0
-        .iter_mut()
-        .zip(t1.iter_mut())
-        .zip(t2.iter_mut())
-        .zip(t3.iter_mut())
-        .zip(t4.iter_mut())
-        .zip(t5.iter_mut())
-    {
-        let (z0, z1, z2, z3, z4, z5) = (*t0, *t1, *t2, *t3, *t4, *t5);
-        *t0 = 4.0 * z0 - 5.0 * z2 + z4;
-        *t1 = -4.0 * z1 - 4.0 * z2 + z3 + z4;
-        *t2 = 4.0 * z1 - 4.0 * z2 - z3 + z4;
-        *t3 = -2.0 * z1 - z2 + 2.0 * z3 + z4;
-        *t4 = 2.0 * z1 - z2 - 2.0 * z3 + z4;
-        *t5 = 4.0 * z1 - 5.0 * z3 + z5;
-    }
-}
-
-/// KataGo `ConvLayer::apply`'s output transform of six points into `out_tile` (4 for 3×3, 2
-/// for 5×5), for every channel.
-fn winograd_out(t: [&mut [f32]; IN_TILE], out_tile: usize) {
-    let [t0, t1, t2, t3, t4, t5] = t;
-    for (((((t0, t1), t2), t3), t4), t5) in t0
-        .iter_mut()
-        .zip(t1.iter_mut())
-        .zip(t2.iter_mut())
-        .zip(t3.iter_mut())
-        .zip(t4.iter_mut())
-        .zip(t5.iter())
-    {
-        let (z0, z1, z2, z3, z4, z5) = (*t0, *t1, *t2, *t3, *t4, *t5);
-        *t0 = z0 + z1 + z2 + z3 + z4;
-        if out_tile == 2 {
-            *t1 = (z1 - z2) + 2.0 * (z3 - z4) + z5;
-        } else {
-            *t1 = (z1 - z2) + 2.0 * (z3 - z4);
-            *t2 = (z1 + z2) + 4.0 * (z3 + z4);
-            *t3 = (z1 - z2) + 8.0 * (z3 - z4) + z5;
-        }
-    }
-}
-
-impl ConvLayer {
-    #[cfg(test)]
-    fn new(desc: &ConvLayerDesc) -> Result<Self, ModelError> {
-        Self::with(
-            desc,
-            LayerOptions {
-                precision: WeightPrecision::F32,
-                winograd: true,
-            },
-        )
-    }
-
-    /// KataGo `ConvLayer::ConvLayer`, or with image patches for every size when
-    /// `p.winograd` is false.
-    fn with(desc: &ConvLayerDesc, p: LayerOptions) -> Result<Self, ModelError> {
-        if desc.dilation_x != 1 || desc.dilation_y != 1 {
-            return Err(ModelError(
-                "Eigen backend: Encountered convolution dilation factors other than 1, not supported".to_owned(),
-            ));
-        }
-        let (ys, xs) = (desc.conv_y_size as usize, desc.conv_x_size as usize);
-        let (ics, ocs) = (desc.in_channels as usize, desc.out_channels as usize);
-        let at = |oc: usize, ic: usize, y: usize, x: usize| {
-            desc.weights[((oc * ics + ic) * ys + y) * xs + x]
-        };
-        if p.winograd && ((xs, ys) == (3, 3) || (xs, ys) == (5, 5)) {
-            let transform = if xs == 3 {
-                transform3x3_6
-            } else {
-                transform5x5_6
-            };
-            let mut trans = vec![0.0; IN_TILE_AREA * ics * ocs];
-            for oc in 0..ocs {
-                for ic in 0..ics {
-                    let mut tmp = [[0.0f32; IN_TILE]; IN_TILE];
-                    for (y, row) in tmp.iter_mut().enumerate().take(ys) {
-                        for (x, v) in row.iter_mut().enumerate().take(xs) {
-                            *v = at(oc, ic, y, x);
-                        }
-                    }
-                    for row in tmp.iter_mut().take(ys) {
-                        transform(row);
-                    }
-                    for x in 0..IN_TILE {
-                        let mut col = tmp.map(|row| row[x]);
-                        transform(&mut col);
-                        for (row, v) in tmp.iter_mut().zip(col) {
-                            row[x] = v;
-                        }
-                    }
-                    for (y, row) in tmp.iter().enumerate() {
-                        for (x, &v) in row.iter().enumerate() {
-                            trans[((y * IN_TILE + x) * ics + ic) * ocs + oc] = v;
-                        }
-                    }
-                }
-            }
-            return Ok(Self {
-                conv_y_size: ys,
-                conv_x_size: xs,
-                in_channels: ics,
-                out_channels: ocs,
-                kernel: ConvKernel::Winograd(Weights::new(trans, p.precision)),
-            });
-        }
-        let mut weights = vec![0.0; desc.weights.len()];
-        for oc in 0..ocs {
-            for ic in 0..ics {
-                for y in 0..ys {
-                    for x in 0..xs {
-                        weights[((y * xs + x) * ics + ic) * ocs + oc] = at(oc, ic, y, x);
-                    }
-                }
-            }
-        }
-        Ok(Self {
-            conv_y_size: ys,
-            conv_x_size: xs,
-            in_channels: ics,
-            out_channels: ocs,
-            kernel: ConvKernel::Patches(Weights::new(weights, p.precision)),
-        })
-    }
-
-    /// KataGo `ConvLayer::apply`.
-    fn apply(&self, d: Dims, input: &[f32], output: &mut [f32], accumulate: bool) {
-        match &self.kernel {
-            ConvKernel::Winograd(w) => {
-                w.with_f32(|w| self.apply_winograd(d, w, input, output, accumulate));
-            }
-            ConvKernel::Patches(w) => {
-                w.with_f32(|w| self.apply_patches(d, w, input, output, accumulate));
-            }
-        }
-    }
-
-    /// KataGo `ConvLayer::apply` for 3×3 and 5×5: Winograd F(4×4, 3×3) or F(2×2, 5×5) on
-    /// 6×6 input tiles, one matrix multiply per tile point.
-    fn apply_winograd(
-        &self,
-        d: Dims,
-        kernel: &[f32],
-        input: &[f32],
-        output: &mut [f32],
-        accumulate: bool,
-    ) {
-        let (ic, oc) = (self.in_channels, self.out_channels);
-        let five = self.conv_x_size == 5;
-        let out_tile = if five { 2 } else { 4 };
-        let offset: isize = if five { -2 } else { -1 };
-        let tiles_x = d.x_len.div_ceil(out_tile);
-        let tiles_y = d.y_len.div_ceil(out_tile);
-        let tiles = d.batch * tiles_y * tiles_x;
-        let mut tile = SizedBuf::new(IN_TILE_AREA * ic.max(oc));
-        let mut trans_in = SizedBuf::new(IN_TILE_AREA * tiles * ic);
-        let mut trans_out = SizedBuf::new(IN_TILE_AREA * tiles * oc);
-        let tile_indices = (0..d.batch)
-            .flat_map(|n| (0..tiles_y).flat_map(move |ty| (0..tiles_x).map(move |tx| (n, ty, tx))));
-        for (b, (n, ty, tx)) in tile_indices.clone().enumerate() {
-            for dy in 0..IN_TILE {
-                for dx in 0..IN_TILE {
-                    let x = (tx * out_tile + dx) as isize + offset;
-                    let y = (ty * out_tile + dy) as isize + offset;
-                    let dst = &mut tile[(dy * IN_TILE + dx) * ic..][..ic];
-                    if x < 0 || y < 0 || x >= d.x_len as isize || y >= d.y_len as isize {
-                        dst.fill(0.0);
-                    } else {
-                        let src = ((n * d.y_len + y as usize) * d.x_len + x as usize) * ic;
-                        dst.copy_from_slice(&input[src..src + ic]);
-                    }
-                }
-            }
-            for sub_y in 0..IN_TILE {
-                winograd_in(six_rows(&mut tile, ic, sub_y * IN_TILE, 1));
-            }
-            for sub_x in 0..IN_TILE {
-                winograd_in(six_rows(&mut tile, ic, sub_x, IN_TILE));
-            }
-            for sub in 0..IN_TILE_AREA {
-                trans_in[(sub * tiles + b) * ic..][..ic].copy_from_slice(&tile[sub * ic..][..ic]);
-            }
-        }
-        for sub in 0..IN_TILE_AREA {
-            mat_mul(
-                tiles,
-                oc,
-                ic,
-                &trans_in[sub * tiles * ic..][..tiles * ic],
-                &kernel[sub * ic * oc..][..ic * oc],
-                &mut trans_out[sub * tiles * oc..][..tiles * oc],
-                false,
-            );
-        }
-        for (b, (n, ty, tx)) in tile_indices.enumerate() {
-            for sub in 0..IN_TILE_AREA {
-                tile[sub * oc..][..oc].copy_from_slice(&trans_out[(sub * tiles + b) * oc..][..oc]);
-            }
-            for sub_y in 0..IN_TILE {
-                winograd_out(six_rows(&mut tile, oc, sub_y * IN_TILE, 1), out_tile);
-            }
-            for sub_x in 0..out_tile {
-                winograd_out(six_rows(&mut tile, oc, sub_x, IN_TILE), out_tile);
-            }
-            for dy in 0..out_tile {
-                for dx in 0..out_tile {
-                    let (x, y) = (tx * out_tile + dx, ty * out_tile + dy);
-                    if x >= d.x_len || y >= d.y_len {
-                        continue;
-                    }
-                    let src = &tile[(dy * IN_TILE + dx) * oc..][..oc];
-                    let dst = &mut output[((n * d.y_len + y) * d.x_len + x) * oc..][..oc];
-                    if accumulate {
-                        for (o, s) in dst.iter_mut().zip(src) {
-                            *o += s;
-                        }
-                    } else {
-                        dst.copy_from_slice(src);
-                    }
-                }
-            }
-        }
-    }
-
-    /// KataGo `ConvLayer::apply` for other sizes: one matrix multiply over image patches.
-    fn apply_patches(
-        &self,
-        d: Dims,
-        w: &[f32],
-        input: &[f32],
-        output: &mut [f32],
-        accumulate: bool,
-    ) {
-        let rows = d.rows();
-        if self.conv_x_size == 1 && self.conv_y_size == 1 {
-            mat_mul(
-                rows,
-                self.out_channels,
-                self.in_channels,
-                input,
-                w,
-                output,
-                accumulate,
-            );
-            return;
-        }
-        let ic = self.in_channels;
-        let patch_len = self.conv_y_size * self.conv_x_size * ic;
-        let (ry, rx) = (
-            (self.conv_y_size / 2) as isize,
-            (self.conv_x_size / 2) as isize,
-        );
-        let mut patches = SizedBuf::new(rows * patch_len);
-        for (row, patch) in patches.chunks_exact_mut(patch_len).enumerate() {
-            let n = row / d.area();
-            let (y, x) = (
-                (row % d.area() / d.x_len) as isize,
-                (row % d.x_len) as isize,
-            );
-            for dy in 0..self.conv_y_size as isize {
-                let sy = y + dy - ry;
-                for dx in 0..self.conv_x_size as isize {
-                    let sx = x + dx - rx;
-                    let dst = (dy as usize * self.conv_x_size + dx as usize) * ic;
-                    // The reused buffer holds old values: the padding is written as zeros.
-                    if sy < 0 || sy >= d.y_len as isize || sx < 0 || sx >= d.x_len as isize {
-                        patch[dst..dst + ic].fill(0.0);
-                        continue;
-                    }
-                    let src = ((n * d.y_len + sy as usize) * d.x_len + sx as usize) * ic;
-                    patch[dst..dst + ic].copy_from_slice(&input[src..src + ic]);
-                }
-            }
-        }
-        mat_mul(
-            rows,
-            self.out_channels,
-            patch_len,
-            &patches,
-            w,
-            output,
-            accumulate,
-        );
-    }
 }
 
 /// A batch norm with its activation, zero off the board. KataGo `BatchNormLayer`.
@@ -630,32 +158,20 @@ impl BatchNormLayer {
     }
 
     fn apply(&self, mask: &Mask, input: &[f32], output: &mut [f32]) {
-        // One loop for each activation, so that each is vectorized.
-        match self.activation {
-            Activation::Identity => self.apply_with(mask, input, output, |x| x),
-            Activation::Relu => self.apply_with(mask, input, output, |x| x.max(0.0)),
-            Activation::Mish => self.apply_with(mask, input, output, mish),
-            Activation::Silu => self.apply_with(mask, input, output, silu),
-            Activation::MishScale8 => {
-                self.apply_with(mask, input, output, |x| mish(8.0 * x) / 8.0);
-            }
-        }
+        with_activation!(self.activation, |A| self
+            .apply_rows::<A>(mask, input, output));
     }
 
-    fn apply_with(&self, mask: &Mask, input: &[f32], output: &mut [f32], act: impl Fn(f32) -> f32) {
+    /// KataGo `BatchNormLayer::applyRows`.
+    fn apply_rows<A: Act>(&self, mask: &Mask, input: &[f32], output: &mut [f32]) {
+        let isa = Isa::detect();
         let c = self.scale.len();
-        for ((out, inp), &m) in output
-            .chunks_exact_mut(c)
-            .zip(input.chunks_exact(c))
-            .zip(&mask.mask)
-        {
+        let rows = output.chunks_exact_mut(c).zip(input.chunks_exact(c));
+        for ((row_out, row_in), &m) in rows.zip(&mask.mask) {
             if m == 1.0 {
-                for (((o, &x), &s), &b) in out.iter_mut().zip(inp).zip(&self.scale).zip(&self.bias)
-                {
-                    *o = act(x * s + b);
-                }
+                cpu_kernels::norm_row::<A>(isa, row_in, &self.scale, &self.bias, row_out);
             } else {
-                out.fill(0.0);
+                row_out.fill(0.0);
             }
         }
     }
@@ -663,10 +179,8 @@ impl BatchNormLayer {
 
 /// KataGo `MatMulLayer`: `out[n] = in[n] × weights`.
 struct MatMulLayer {
-    in_channels: usize,
     out_channels: usize,
-    /// `in × out`, as in the model file.
-    weights: Weights,
+    weights: PackedMatrices,
 }
 
 impl MatMulLayer {
@@ -676,26 +190,29 @@ impl MatMulLayer {
     }
 
     fn with(desc: &MatMulLayerDesc, p: WeightPrecision) -> Self {
+        Self::reordered(desc, p, |oc| oc)
+    }
+
+    /// With the output channels in another order: channel `oc` is the one that would have
+    /// been channel `original(oc)`.
+    fn reordered(
+        desc: &MatMulLayerDesc,
+        p: WeightPrecision,
+        original: impl Fn(usize) -> usize,
+    ) -> Self {
+        let (ics, ocs) = (desc.in_channels as usize, desc.out_channels as usize);
         Self {
-            in_channels: desc.in_channels as usize,
-            out_channels: desc.out_channels as usize,
-            weights: Weights::new(desc.weights.clone(), p),
+            out_channels: ocs,
+            weights: PackedMatrices::new((1, ics, ocs), p, |_, ic, oc| {
+                desc.weights[ic * ocs + original(oc)]
+            }),
         }
     }
 
-    fn apply(&self, batch: usize, input: &[f32]) -> Vec<f32> {
-        let mut out = vec![0.0; batch * self.out_channels];
-        self.weights.with_f32(|w| {
-            mat_mul(
-                batch,
-                self.out_channels,
-                self.in_channels,
-                input,
-                w,
-                &mut out,
-                false,
-            );
-        });
+    fn apply(&self, batch: usize, input: &[f32]) -> SizedBuf {
+        let mut out = SizedBuf::new(batch * self.out_channels);
+        self.weights
+            .apply(0, batch, input, &mut out, Output::Replace);
         out
     }
 }
@@ -707,10 +224,10 @@ fn add_bias(desc: &MatBiasLayerDesc, values: &mut [f32]) {
     }
 }
 
+/// KataGo `ActivationLayer`.
 fn activate_all(act: &ActivationLayerDesc, values: &mut [f32]) {
-    values
-        .iter_mut()
-        .for_each(|v| *v = activate(*v, act.activation));
+    let isa = Isa::detect();
+    with_activation!(act.activation, |A| cpu_kernels::activate::<A>(isa, values));
 }
 
 /// Adds one bias per batch row and channel to every position. KataGo `addNCBiasInplace`.
@@ -726,23 +243,22 @@ fn add_nc_bias(d: Dims, values: &mut [f32], bias: &[f32]) {
 
 /// Mean, scaled mean and max over the board of each channel. KataGo `poolRowsGPool`.
 fn pool_rows_gpool(d: Dims, mask: &Mask, input: &[f32]) -> Vec<f32> {
+    let isa = Isa::detect();
     let c = input.len() / d.rows();
     let mut out = vec![0.0; d.batch * c * 3];
-    for n in 0..d.batch {
-        let o = &mut out[n * 3 * c..(n + 1) * 3 * c];
-        for ch in 0..c {
-            let (mut s, mut m) = (0.0f32, -1.0f32);
-            for pos in 0..d.area() {
-                let x = input[(n * d.area() + pos) * c + ch];
-                s += x;
-                // Off the board the input is 0, so x + mask - 1 is -1 there, below any activation.
-                m = m.max(x + (mask.mask[n * d.area() + pos] - 1.0));
-            }
-            let div = mask.sum[n];
-            let mean = s / div;
-            o[ch] = mean;
-            o[ch + c] = mean * (div.sqrt() - 14.0) * 0.1;
-            o[ch + 2 * c] = m;
+    for (n, o) in out.chunks_exact_mut(3 * c).enumerate() {
+        let (sum, rest) = o.split_at_mut(c);
+        let (scaled, max) = rest.split_at_mut(c);
+        max.fill(-1.0);
+        let rows = input[n * d.area() * c..].chunks_exact(c);
+        for (row, &m) in rows.zip(&mask.mask[n * d.area()..][..d.area()]) {
+            // Off the board the input is 0, so x + mask - 1 is -1 there, below any activation.
+            cpu_kernels::pool_row(isa, row, m - 1.0, sum, max);
+        }
+        let div = mask.sum[n];
+        for (s, scaled) in sum.iter_mut().zip(scaled) {
+            *s /= div;
+            *scaled = *s * (div.sqrt() - 14.0) * 0.1;
         }
     }
     out
@@ -752,19 +268,18 @@ fn pool_rows_gpool(d: Dims, mask: &Mask, input: &[f32]) -> Vec<f32> {
 fn pool_rows_value_head(d: Dims, mask: &Mask, input: &[f32]) -> Vec<f32> {
     let c = input.len() / d.rows();
     let mut out = vec![0.0; d.batch * c * 3];
-    for n in 0..d.batch {
-        let o = &mut out[n * 3 * c..(n + 1) * 3 * c];
-        for ch in 0..c {
-            let mut s = 0.0f32;
-            for pos in 0..d.area() {
-                s += input[(n * d.area() + pos) * c + ch];
-            }
-            let div = mask.sum[n];
-            let sqrt_div = div.sqrt();
-            let mean = s / div;
-            o[ch] = mean;
-            o[ch + c] = mean * (sqrt_div - 14.0) * 0.1;
-            o[ch + 2 * c] = mean * ((sqrt_div - 14.0) * (sqrt_div - 14.0) * 0.01 - 0.1);
+    for (n, o) in out.chunks_exact_mut(3 * c).enumerate() {
+        let (sum, rest) = o.split_at_mut(c);
+        let (scaled1, scaled2) = rest.split_at_mut(c);
+        for row in input[n * d.area() * c..].chunks_exact(c).take(d.area()) {
+            sum.iter_mut().zip(row).for_each(|(s, x)| *s += x);
+        }
+        let div = mask.sum[n];
+        let sqrt_div = div.sqrt();
+        for ((s, scaled1), scaled2) in sum.iter_mut().zip(scaled1).zip(scaled2) {
+            *s /= div;
+            *scaled1 = *s * (sqrt_div - 14.0) * 0.1;
+            *scaled2 = *s * ((sqrt_div - 14.0) * (sqrt_div - 14.0) * 0.01 - 0.1);
         }
     }
     out
@@ -790,10 +305,10 @@ impl NormActConv {
     }
 
     /// Applies the norm to `input` and the convolution to the result, into `output`.
-    fn apply(&self, d: Dims, mask: &Mask, input: &[f32], output: &mut [f32], accumulate: bool) {
+    fn apply(&self, d: Dims, mask: &Mask, input: &[f32], output: &mut [f32], output_mode: Output) {
         let mut normed = SizedBuf::new(input.len());
         self.norm.apply(mask, input, &mut normed);
-        self.conv.apply(d, &normed, output, accumulate);
+        self.conv.apply(d, &normed, output, output_mode);
     }
 }
 
@@ -853,30 +368,32 @@ impl ResidualBlock {
         match self {
             Self::Ordinary(first, second) => {
                 let mut mid = SizedBuf::new(d.rows() * first.conv.out_channels);
-                first.apply(d, mask, trunk, &mut mid, false);
-                second.apply(d, mask, &mid, trunk, true);
+                first.apply(d, mask, trunk, &mut mid, Output::Replace);
+                second.apply(d, mask, &mid, trunk, Output::Add);
             }
             Self::GlobalPooling(b) => {
                 let mut normed = SizedBuf::new(trunk.len());
                 b.pre_bn.apply(mask, trunk, &mut normed);
                 let mut regular = SizedBuf::new(d.rows() * b.regular_conv.out_channels);
-                b.regular_conv.apply(d, &normed, &mut regular, false);
+                b.regular_conv
+                    .apply(d, &normed, &mut regular, Output::Replace);
                 let mut gpool = SizedBuf::new(d.rows() * b.gpool_conv.out_channels);
-                b.gpool_conv.apply(d, &normed, &mut gpool, false);
+                b.gpool_conv.apply(d, &normed, &mut gpool, Output::Replace);
                 let mut gpool2 = SizedBuf::new(gpool.len());
                 b.gpool_bn.apply(mask, &gpool, &mut gpool2);
                 let pooled = pool_rows_gpool(d, mask, &gpool2);
                 let bias = b.gpool_to_bias_mul.apply(d.batch, &pooled);
                 add_nc_bias(d, &mut regular, &bias);
-                b.norm_act_conv2.apply(d, mask, &regular, trunk, true);
+                b.norm_act_conv2
+                    .apply(d, mask, &regular, trunk, Output::Add);
             }
             Self::NestedBottleneck(first, blocks, last) => {
                 let mut mid = SizedBuf::new(d.rows() * first.conv.out_channels);
-                first.apply(d, mask, trunk, &mut mid, false);
+                first.apply(d, mask, trunk, &mut mid, Output::Replace);
                 blocks
                     .iter()
                     .for_each(|block| block.apply(d, mask, &mut mid));
-                last.apply(d, mask, &mid, trunk, true);
+                last.apply(d, mask, &mid, trunk, Output::Add);
             }
             Self::TransformerAttention(b) => b.apply(d, mask, trunk),
             Self::TransformerFfn(b) => b.apply(d, mask, trunk),
@@ -893,7 +410,7 @@ struct MetadataEncoder {
 }
 
 impl MetadataEncoder {
-    fn apply(&self, batch: usize, input: &[f32]) -> Vec<f32> {
+    fn apply(&self, batch: usize, input: &[f32]) -> SizedBuf {
         let mut x = self.mul1.apply(batch, input);
         add_bias(&self.desc.bias1, &mut x);
         activate_all(&self.desc.act1, &mut x);
@@ -949,7 +466,8 @@ impl Trunk {
     fn apply(&self, d: Dims, mask: &Mask, input: &NetInput<'_>) -> Vec<f32> {
         let c = self.initial_conv.out_channels;
         let mut trunk = vec![0.0; d.rows() * c];
-        self.initial_conv.apply(d, input.spatial, &mut trunk, false);
+        self.initial_conv
+            .apply(d, input.spatial, &mut trunk, Output::Replace);
         let global_bias = self.initial_mat_mul.apply(d.batch, input.global);
         add_nc_bias(d, &mut trunk, &global_bias);
         if let (Some(encoder), Some(meta)) = (&self.metadata_encoder, input.meta) {
@@ -1001,9 +519,9 @@ impl PolicyHead {
     /// The spatial policy logits and the pass logits.
     fn apply(&self, d: Dims, mask: &Mask, trunk: &[f32]) -> (Vec<f32>, Vec<f32>) {
         let mut p1 = SizedBuf::new(d.rows() * self.p1_conv.out_channels);
-        self.p1_conv.apply(d, trunk, &mut p1, false);
+        self.p1_conv.apply(d, trunk, &mut p1, Output::Replace);
         let mut g1 = SizedBuf::new(d.rows() * self.g1_conv.out_channels);
-        self.g1_conv.apply(d, trunk, &mut g1, false);
+        self.g1_conv.apply(d, trunk, &mut g1, Output::Replace);
         let mut g1_normed = SizedBuf::new(g1.len());
         self.g1_bn.apply(mask, &g1, &mut g1_normed);
         let g1_concat = pool_rows_gpool(d, mask, &g1_normed);
@@ -1012,7 +530,8 @@ impl PolicyHead {
         let mut p1_normed = SizedBuf::new(p1.len());
         self.p1_bn.apply(mask, &p1, &mut p1_normed);
         let mut policy = vec![0.0; d.rows() * self.p2_conv.out_channels];
-        self.p2_conv.apply(d, &p1_normed, &mut policy, false);
+        self.p2_conv
+            .apply(d, &p1_normed, &mut policy, Output::Replace);
 
         let mut pass = self.gpool_to_pass_mul.apply(d.batch, &g1_concat);
         if let (Some(bias), Some(act), Some(mul2)) = (
@@ -1024,7 +543,7 @@ impl PolicyHead {
             activate_all(act, &mut pass);
             pass = mul2.apply(d.batch, &pass);
         }
-        (policy, pass)
+        (policy, pass.to_vec())
     }
 }
 
@@ -1055,7 +574,7 @@ impl ValueHead {
     /// The value logits, the score values and the ownership.
     fn apply(&self, d: Dims, mask: &Mask, trunk: &[f32]) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
         let mut v1 = SizedBuf::new(d.rows() * self.v1_conv.out_channels);
-        self.v1_conv.apply(d, trunk, &mut v1, false);
+        self.v1_conv.apply(d, trunk, &mut v1, Output::Replace);
         let mut v1_normed = SizedBuf::new(v1.len());
         self.v1_bn.apply(mask, &v1, &mut v1_normed);
         let v1_mean = pool_rows_value_head(d, mask, &v1_normed);
@@ -1068,8 +587,8 @@ impl ValueHead {
         add_bias(&self.desc.sv3_bias, &mut score_value);
         let mut ownership = vec![0.0; d.rows() * self.ownership_conv.out_channels];
         self.ownership_conv
-            .apply(d, &v1_normed, &mut ownership, false);
-        (value, score_value, ownership)
+            .apply(d, &v1_normed, &mut ownership, Output::Replace);
+        (value.to_vec(), score_value.to_vec(), ownership)
     }
 }
 
@@ -1128,9 +647,35 @@ impl Network {
     }
 }
 
-/// The CPU backend: each evaluation runs on the thread that asks for it. KataGo's Eigen
-/// backend.
-impl Backend for Network {
+/// A model to run on the CPU. KataGo's Eigen backend.
+pub(crate) struct CpuModel<'a> {
+    pub(crate) desc: &'a ModelDesc,
+    pub(crate) options: LayerOptions,
+}
+
+impl LoadedModel for CpuModel<'_> {
+    fn desc(&self) -> &ModelDesc {
+        self.desc
+    }
+
+    fn create_context(
+        &self,
+        _: &ContextParams,
+    ) -> Result<Arc<dyn backend::ComputeContext>, ModelError> {
+        Ok(Arc::new(CpuContext {
+            net: Network::with_options(self.desc, self.options)?,
+            header: self.desc.into(),
+        }))
+    }
+}
+
+/// The layers, which every server thread runs on its own inputs.
+struct CpuContext {
+    net: Network,
+    header: ModelHeader,
+}
+
+impl backend::ComputeContext for CpuContext {
     fn name(&self) -> &'static str {
         "CPU"
     }
@@ -1139,8 +684,17 @@ impl Backend for Network {
         BatchPolicy::CpuLocal
     }
 
-    fn apply(&self, input: &NetInput<'_>) -> Result<NetOutput, BackendError> {
-        Ok(Network::apply(self, input))
+    fn model_header(&self) -> &ModelHeader {
+        &self.header
+    }
+
+    fn create_handle(
+        self: Arc<Self>,
+        _: &HandleParams,
+    ) -> Result<Box<dyn backend::ComputeHandle>, BackendError> {
+        // The weights may be held in fp16, but the layers compute in f32.
+        let run = |c: &Self, input: &NetInput<'_>| Ok(c.net.apply(input));
+        Ok(Box::new(SharedHandle::new(self, run, false)))
     }
 }
 

@@ -1,4 +1,4 @@
-//! The graph builder and its layers. KataGo 1.18.1 `cpp/neuralnet/onnxmodelbuilder.cpp`
+//! The graph builder and its layers. KataGo 1.19.0 `cpp/neuralnet/onnxmodelbuilder.cpp`
 //! `struct Builder`, with the same node names, tensor names, initializers and order, so that
 //! the graph matches the one KataGo hands TensorRT.
 
@@ -53,6 +53,8 @@ pub(super) struct Builder {
     pub(super) mask_bias: String,
     pub(super) trunk_tip_and_head: Vec<String>,
     pub(super) rms_norm: Vec<String>,
+    /// The nodes that multiply by the mask, for `OnnxModel::mask_node_names`. Not in KataGo.
+    pub(super) mask_nodes: Vec<String>,
     counter: usize,
     hw_axes: String,
     nhwc_mask: String,
@@ -74,6 +76,7 @@ impl Builder {
             mask_bias: String::new(),
             trunk_tip_and_head: Vec::new(),
             rms_norm: Vec::new(),
+            mask_nodes: Vec::new(),
             counter: 0,
             hw_axes: String::new(),
             nhwc_mask: String::new(),
@@ -343,7 +346,9 @@ impl Builder {
         if self.exact {
             return input.to_owned();
         }
-        self.op("Mul", &[input, INPUT_MASK], &format!("{base}/mask"))
+        let name = format!("{base}/mask");
+        self.mask_nodes.push(name.clone());
+        self.op("Mul", &[input, INPUT_MASK], &name)
     }
 
     fn mask_layout(&mut self, input: &str, base: &str, nhwc: bool) -> String {
@@ -585,7 +590,9 @@ impl Builder {
             self.nhwc_mask = self.transpose(INPUT_MASK, &[0, 2, 3, 1], "InputMask/nhwc");
         }
         let mask = self.nhwc_mask.clone();
-        self.op("Mul", &[input, &mask], &format!("{base}/mask"))
+        let name = format!("{base}/mask");
+        self.mask_nodes.push(name.clone());
+        self.op("Mul", &[input, &mask], &name)
     }
 
     /// KataGo `buildTrunkTipRMSNorm`.
@@ -598,22 +605,25 @@ impl Builder {
         let name = &desc.name;
         let c = i64_of(desc.num_channels);
         let start = self.node_count();
-        let sq = self.op("Mul", &[input, input], &format!("{name}/sq"));
+        // One RMS for the whole board divides every position, so a value off the board far larger
+        // than those on it could overflow fp16, and the mask would then make it NaN: the input is
+        // masked first. KataGo 1.19.0.
+        let norm_input = if desc.spatial && !self.exact {
+            self.op("Mul", &[input, INPUT_MASK], &format!("{name}/inmask"))
+        } else {
+            input.to_owned()
+        };
+        let sq = self.op("Mul", &[&norm_input, &norm_input], &format!("{name}/sq"));
         let mean_sq = if desc.spatial {
             // Over the channels and the board, as a mean so that fp16 cannot overflow; off the
             // board, divided by the board's share of the buffer.
-            let reduce_in = if self.exact {
-                sq
-            } else {
-                self.op("Mul", &[&sq, INPUT_MASK], &format!("{name}/sqmask"))
-            };
             let axes_name = self.uniq(&format!("{name}/axCHW"));
             let axes = self.add_int64_initializer(&axes_name, &[1, 2, 3]);
             let full_name = format!("{name}/meansqfull");
             let out = self.uniq(&full_name);
             let full = self.node_with(
                 "ReduceMean",
-                &[&reduce_in, &axes],
+                &[&sq, &axes],
                 out,
                 &full_name,
                 &[Attr::Int("keepdims", 1)],
@@ -639,7 +649,7 @@ impl Builder {
         };
         let rms = self.eps_sqrt(&mean_sq, name, desc.epsilon);
         self.record_rms_norm_since(start);
-        let normed = self.op("Div", &[input, &rms], &format!("{name}/normed"));
+        let normed = self.op("Div", &[&norm_input, &rms], &format!("{name}/normed"));
         let g = self.add_initializer(&format!("{name}.gamma"), &[1, c, 1, 1], &desc.gamma);
         let b = self.add_initializer(&format!("{name}.beta"), &[1, c, 1, 1], &desc.beta);
         let scaled = self.op("Mul", &[&normed, &g], &format!("{name}/scaled"));

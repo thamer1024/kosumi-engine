@@ -17,6 +17,9 @@ pub(super) const POLICY_ILLEGAL_SELECTION_VALUE: f64 = -1e50;
 /// The selection value of a root move that cannot catch up. KataGo
 /// `Search::FUTILE_VISITS_PRUNE_VALUE`.
 const FUTILE_VISITS_PRUNE_VALUE: f64 = -1e40;
+/// The selection value of a focus target, above any other. KataGo
+/// `Search::ROOT_FOCUS_SELECTION_VALUE`.
+const ROOT_FOCUS_SELECTION_VALUE: f64 = 1e30;
 
 /// The parent's side of the selection values. KataGo passes these as separate arguments.
 #[derive(Debug, Clone, Copy)]
@@ -439,12 +442,37 @@ impl Search<'_> {
             best_child_move_loc: Loc::NULL,
             count_edge_visit: true,
         };
+        let focus_target = if is_root {
+            self.draw_focus_target(thread)
+        } else {
+            None
+        };
+        if focus_target.is_some() {
+            // These playouts do not count for the limits.
+            thread.should_count_playout = false;
+        }
         let children = node.get_children_at(node_state);
 
         let (mut mass_visited, mut max_child_weight, mut total_child_weight) = (0.0, 0.0, 0.0);
         let mut total_child_edge_visits = 0;
         let nn_output = node.get_nn_output().expect("node was evaluated");
         let mut policy = nn_output.get_policy_probs_maybe_noised();
+
+        // A capped node with a snapshot keeps its distribution instead of following PUCT.
+        if self.visit_cap(node.next_pla).is_some()
+            && let Some(snapshot) = node.visit_cap_snapshot.get()
+        {
+            let visits = node.stats.visits.load(Ordering::Acquire);
+            let weight_sum = node.stats.weight_sum.load(Ordering::Acquire);
+            return self.select_child_to_match_visit_cap_snapshot(
+                snapshot,
+                children,
+                policy,
+                weight_sum / visits.max(1) as f64,
+                focus_target,
+            );
+        }
+
         for (child_pointer, child) in children.iter() {
             let move_loc = child_pointer.get_move_loc_relaxed();
             let prob = policy[self.pos(move_loc)];
@@ -462,7 +490,7 @@ impl Search<'_> {
         }
 
         let (use_human_sl, count_edge_visit) = self.human_sl_draw(thread, node, is_root);
-        sel.count_edge_visit = count_edge_visit;
+        sel.count_edge_visit = count_edge_visit && focus_target.is_none();
         if use_human_sl {
             // Swap in the human policy and recompute the policy mass visited.
             let human = node
@@ -482,7 +510,10 @@ impl Search<'_> {
         if !sel.count_edge_visit {
             total_child_weight = 0.0;
             max_child_weight = 0.0;
-            for (_, child) in children.iter() {
+            for (child_pointer, child) in children.iter() {
+                if policy[self.pos(child_pointer.get_move_loc_relaxed())] < 0.0 {
+                    continue;
+                }
                 let child_weight = child.stats.weight_sum.load(Ordering::Acquire);
                 total_child_weight += child_weight;
                 if child_weight > max_child_weight {
@@ -513,7 +544,7 @@ impl Search<'_> {
             sel.num_children_found += 1;
             let child_edge_visits = child_pointer.get_edge_visits();
             let move_loc = child_pointer.get_move_loc_relaxed();
-            let selection_value = self.explore_selection_value_of_child(
+            let mut selection_value = self.explore_selection_value_of_child(
                 node,
                 policy,
                 child,
@@ -522,12 +553,30 @@ impl Search<'_> {
                 &ctx,
                 Some(thread),
             );
+            if focus_target == Some(move_loc) && selection_value > POLICY_ILLEGAL_SELECTION_VALUE {
+                selection_value = ROOT_FOCUS_SELECTION_VALUE;
+            }
             if selection_value > max_selection_value {
                 max_selection_value = selection_value;
                 sel.best_child_idx = Some(i);
                 sel.best_child_move_loc = move_loc;
             }
             poses_with_child[self.pos(move_loc)] = true;
+        }
+
+        // A focus target without a child beats every child and every other new move.
+        if let Some(target) = focus_target
+            && self.searchable_new_move(
+                thread,
+                policy,
+                &poses_with_child,
+                is_root,
+                self.pos(target),
+            ) == Some(target)
+        {
+            max_selection_value = ROOT_FOCUS_SELECTION_VALUE;
+            sel.best_child_idx = Some(sel.num_children_found);
+            sel.best_child_move_loc = target;
         }
 
         // The new child with the best policy.
@@ -540,14 +589,17 @@ impl Search<'_> {
             }
         }
 
-        self.apply_more_passing_hacks(
-            thread,
-            node,
-            node_state,
-            total_child_edge_visits,
-            best_new.map(|b| b.0),
-            &mut sel,
-        );
+        // Focus playouts are already forced to a move.
+        if focus_target.is_none() {
+            self.apply_more_passing_hacks(
+                thread,
+                node,
+                node_state,
+                total_child_edge_visits,
+                best_new.map(|b| b.0),
+                &mut sel,
+            );
+        }
         sel
     }
 
@@ -560,27 +612,49 @@ impl Search<'_> {
         poses_with_child: &[bool],
         is_root: bool,
     ) -> Option<(Loc, f32)> {
-        let (x_size, y_size) = (thread.board.x_size(), thread.board.y_size());
         let mut best: Option<(Loc, f32)> = None;
         for (pos, &prob) in policy.iter().enumerate() {
-            if poses_with_child[pos] || prob < 0.0 {
+            // Only a move above the best so far can replace it, so the others are not looked at:
+            // most positions end here, before their location is worked out. KataGo checks every
+            // position and picks the same move.
+            if best.is_some_and(|(_, p)| prob <= p) {
                 continue;
             }
-            let loc = pos_to_loc(pos, x_size, y_size, self.nn_x_len, self.nn_y_len);
-            if loc == Loc::NULL || (is_root && !self.is_allowed_root_move(loc)) {
-                continue;
-            }
-            let depth = thread.hist.move_history.len() - self.root_hist.move_history.len();
-            if let Some(&until) = self.avoid_move_until(thread.pla).get(loc.i())
-                && i64::try_from(depth).unwrap_or(i64::MAX) < i64::from(until)
+            if let Some(loc) =
+                self.searchable_new_move(thread, policy, poses_with_child, is_root, pos)
+                && best.is_none_or(|(_, p)| prob > p)
             {
-                continue;
-            }
-            if best.is_none_or(|(_, p)| prob > p) {
                 best = Some((loc, prob));
             }
         }
         best
+    }
+
+    /// The move at a policy position, if it has no child and may be searched. Part of KataGo
+    /// `Search::selectBestChildToDescend`.
+    #[inline]
+    fn searchable_new_move(
+        &self,
+        thread: &SearchThread,
+        policy: &[f32],
+        poses_with_child: &[bool],
+        is_root: bool,
+        pos: usize,
+    ) -> Option<Loc> {
+        if poses_with_child[pos] || policy[pos] < 0.0 {
+            return None;
+        }
+        let (x_size, y_size) = (thread.board.x_size(), thread.board.y_size());
+        let loc = pos_to_loc(pos, x_size, y_size, self.nn_x_len, self.nn_y_len);
+        if loc == Loc::NULL || (is_root && !self.is_allowed_root_move(loc)) {
+            return None;
+        }
+        let depth = thread.hist.move_history.len() - self.root_hist.move_history.len();
+        let avoided = self
+            .avoid_move_until(thread.pla)
+            .get(loc.i())
+            .is_some_and(|&until| i64::try_from(depth).unwrap_or(i64::MAX) < i64::from(until));
+        (!avoided).then_some(loc)
     }
 
     /// When passing would end the phase, makes sure both a pass and a non-pass move get
@@ -699,7 +773,7 @@ impl Search<'_> {
         if loc == Loc::PASS {
             if !is_area_ish {
                 extra_root_points -= points * (2.0 / 3.0);
-            } else if hist.has_button {
+            } else if hist.scoring_state.has_button {
                 extra_root_points -= points * 0.5;
             }
         }

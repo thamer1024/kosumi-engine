@@ -1,5 +1,5 @@
 // A small C interface to TensorRT for the Rust backend in mod.rs, which TensorRT's C++-only API
-// needs. It builds an engine from an ONNX graph and runs it, as KataGo 1.18.1
+// needs. It builds an engine from an ONNX graph and runs it, as KataGo 1.19.0
 // cpp/neuralnet/trtbackend.cpp does on its default ONNX path (ComputeHandle and
 // NeuralNet::getOutput). The Rust side writes the graph, names the cache files and lays out the
 // buffers.
@@ -32,7 +32,7 @@
 #include <string>
 #include <vector>
 
-// KataGo 1.18.1 builds TensorRT 10.16 networks with the weakly typed API (kFP16, setPrecision,
+// KataGo 1.19.0 builds TensorRT 10.16 networks with the weakly typed API (kFP16, setPrecision,
 // kOBEY_PRECISION_CONSTRAINTS, platformHasFastFp16), which TensorRT marks deprecated; this does
 // the same, so that the engines match.
 #if defined(_MSC_VER)
@@ -255,21 +255,38 @@ int krs_trt_probe(int gpuIdx, KrsTrtProbe* out, char* err, size_t errLen) {
 // KataGo ComputeHandle::ComputeHandle on the ONNX path. With planCacheFile, as KataGo built with
 // CACHE_TENSORRT_PLAN: a serialized engine followed by the model's SHA-256 and planParams is read
 // from it and used when both match; otherwise the engine is built and saved there. Without it,
-// as KataGo's default: the engine is built each time, with a timing cache.
+// as KataGo's default: the engine is built each time, with a timing cache. With dumpDebugBasePath,
+// KataGo's trtDumpDebugPlanToDir: the graph, the plan and the engine's layers are written to that
+// path with `.onnx`, `.plan` and `.engine.json` after it.
 KrsTrt* krs_trt_create(
   int gpuIdx,
   const char* onnx,
   size_t onnxLen,
   const char* const* fp32Names,
   size_t numFp32Names,
+  const char* const* fp16Names,
+  size_t numFp16Names,
   const KrsTrtParams* p,
   const char* timingCacheFile,
   const char* planCacheFile,
   const char* modelSha256,
   const char* planParams,
+  const char* dumpDebugBasePath,
   char* err,
   size_t errLen) {
   try {
+    const bool dumpDebugPlan = dumpDebugBasePath != nullptr;
+    auto dumpDebug = [&](const char* ext, const char* what, const void* data, size_t size) {
+      std::string path = std::string(dumpDebugBasePath) + ext;
+      std::ofstream out(path, std::ios::out | std::ios::binary);
+      out.write(static_cast<const char*>(data), static_cast<std::streamsize>(size));
+      out.close();
+      if(!out)
+        throw std::runtime_error("TensorRT backend: could not write " + path);
+      note(std::string("TensorRT backend: dumped ") + what + " to " + path);
+    };
+    if(dumpDebugPlan)
+      dumpDebug(".onnx", "emitted ONNX", onnx, onnxLen);
     if(libVersion() / 100 != NV_TENSORRT_VERSION / 100)
       throw std::runtime_error("TensorRT backend: detected incompatible version of TensorRT library");
     cudaCheck("cudaSetDevice", cudaSetDevice(gpuIdx));
@@ -333,6 +350,25 @@ KrsTrt* krs_trt_create(
         "TensorRT backend: none of the layers that must run in FP32 could be matched in the network. "
         "This is a bug; running with useFP16 = false avoids it.");
 
+    // Not in KataGo, which leaves these to TensorRT: in an fp16 engine, the nodes that multiply
+    // an activation by the mask run in fp16. Left to its timings, TensorRT 10.16 often runs them
+    // in fp32 between fp16 convolutions, with a conversion before and after each, and the engine
+    // is then about 40% slower at small batches; which it picks differs from build to build, and
+    // the timing cache and the saved plan keep the pick (DIFFERENCES.md). The mask is 0 or 1 and
+    // the activations it multiplies come from fp16 layers, so the values are those of the engine
+    // TensorRT builds when it picks fp16 itself.
+    if(p->useFP16) {
+      std::set<std::string> maskNames;
+      for(size_t i = 0; i < numFp16Names; i++)
+        maskNames.insert(fp16Names[i]);
+      for(int i = 0; i < network->getNbLayers(); i++) {
+        ILayer* layer = network->getLayer(i);
+        const char* name = layer->getName();
+        if(name != nullptr && maskNames.count(name) && !names.count(name))
+          layer->setPrecision(DataType::kHALF);
+      }
+    }
+
     const int b = p->maxBatchSize;
     auto setProfile = [&](const char* name, Dims4 minDims, Dims4 maxDims) {
       profile->setDimensions(name, OptProfileSelector::kMIN, minDims);
@@ -354,6 +390,10 @@ KrsTrt* krs_trt_create(
       config->setTacticSources(1U << static_cast<uint32_t>(TacticSource::kJIT_CONVOLUTIONS));
       config->setBuilderOptimizationLevel(2);
     }
+    // KataGo: detailed profiling, so that the engine inspector reports each layer's precision,
+    // format and tactic.
+    if(dumpDebugPlan)
+      config->setProfilingVerbosity(ProfilingVerbosity::kDETAILED);
     config->setProfileStream(cudaStreamLegacy);
 
     // Builds the engine, saves the timing cache, and saves the plan with planCacheFile. Called
@@ -370,9 +410,16 @@ KrsTrt* krs_trt_create(
       planBuffer.reset(builder->buildSerializedNetwork(*network, *config));
       if(!planBuffer)
         throw std::runtime_error("TensorRT backend: failed to create plan");
-      if(invalid || blob.empty()) {
+      // KataGo: written back after every build, since nets of the same model version share the file,
+      // and a corrupt one loads as an empty cache. It only speeds up later builds, so one that cannot
+      // be saved is not fatal.
+      try {
         auto serialized = std::unique_ptr<IHostMemory>(config->getTimingCache()->serialize());
+        if(!serialized)
+          throw std::runtime_error("TensorRT backend: failed to serialize the timing cache");
         writeFileAtomically(timingCacheFile, serialized->data(), serialized->size());
+      } catch(const std::exception& e) {
+        note(std::string("Warning: could not save the timing cache: ") + e.what());
       }
       std::string plan(static_cast<const char*>(planBuffer->data()), planBuffer->size());
       if(planCacheFile != nullptr) {
@@ -409,6 +456,8 @@ KrsTrt* krs_trt_create(
       if(plan.empty())
         plan = buildPlan();
     }
+    if(dumpDebugPlan)
+      dumpDebug(".plan", "serialized plan", plan.data(), plan.size());
 
     auto h = std::make_unique<KrsTrt>();
     h->gpuIdx = gpuIdx;
@@ -441,6 +490,16 @@ KrsTrt* krs_trt_create(
       throw std::runtime_error("TensorRT backend: failed to create cuda engine");
     if(!h->exec)
       throw std::runtime_error("TensorRT backend: failed to create execution context");
+    // KataGo: the built engine's layers as JSON, which shows what fused, each tensor's format
+    // and type, and where the reformats and casts sit.
+    if(dumpDebugPlan) {
+      auto inspector = std::unique_ptr<IEngineInspector>(h->engine->createEngineInspector());
+      if(inspector) {
+        const char* info = inspector->getEngineInformation(LayerInformationFormat::kJSON);
+        std::string text = info != nullptr ? info : "";
+        dumpDebug(".engine.json", "engine layer info", text.data(), text.size());
+      }
+    }
     for(int i = 0; i < h->engine->getNbIOTensors(); i++) {
       const char* name = h->engine->getIOTensorName(i);
       Dims dims = h->engine->getTensorShape(name);
@@ -450,9 +509,11 @@ KrsTrt* krs_trt_create(
       void* buf = nullptr;
       cudaCheck("cudaMalloc", cudaMalloc(&buf, bytes));
       h->buffers.emplace(name, buf);
-      h->exec->setTensorAddress(name, buf);
+      if(!h->exec->setTensorAddress(name, buf))
+        throw std::runtime_error(std::string("TensorRT backend: failed to set the address of tensor ") + name);
     }
-    h->exec->setOptimizationProfileAsync(0, cudaStreamPerThread);
+    if(!h->exec->setOptimizationProfileAsync(0, cudaStreamPerThread))
+      throw std::runtime_error("TensorRT backend: failed to set the optimization profile");
     cudaStreamSynchronize(cudaStreamPerThread);
     return h.release();
   } catch(const std::exception& e) {

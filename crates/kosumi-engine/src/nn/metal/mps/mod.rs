@@ -1,5 +1,6 @@
 //! KataGo's own Metal backend, its MPSGraph path (`metallayers.swift` and the MPSGraph part
-//! of `metalbackend.swift`, KataGo 1.18.1), in Rust: the net as one MPSGraph in f32 and NCHW.
+//! of `metalbackend.swift`, KataGo 1.19.0), in Rust: the net as one MPSGraph, whose trunk runs in
+//! f16 or f32 and in NCHW, but for its transformer blocks (`tokens`).
 //! The Core ML (Neural Engine) path is not ported (DIFFERENCES.md).
 //!
 //! The graph is built through [`Ops`], so the same building code makes an MPSGraph on Apple's
@@ -10,22 +11,38 @@
 mod cpu;
 #[cfg(target_vendor = "apple")]
 mod device;
+#[cfg(any(target_vendor = "apple", test))]
+mod limits;
+mod pad;
 #[cfg(test)]
 mod tests;
+mod tokens;
 
 #[cfg(target_vendor = "apple")]
 pub(crate) use device::MpsGraph;
+pub(crate) use pad::PadBatch;
 
 #[cfg(not(target_vendor = "apple"))]
-use crate::nn::backend::{Backend, BackendError, BatchPolicy, NetInput, NetOutput};
+use std::sync::Arc;
+
+#[cfg(not(target_vendor = "apple"))]
+use crate::nn::backend::{
+    BackendError, BatchPolicy, ComputeContext, ComputeHandle, HandleParams, ModelHeader,
+};
 
 use crate::nn::desc::{
     Activation, ActivationLayerDesc, BatchNormLayerDesc, Block, ConvLayerDesc,
     GlobalPoolingResidualBlockDesc, MatBiasLayerDesc, MatMulLayerDesc, ModelDesc,
-    NestedBottleneckResidualBlockDesc, ResidualBlockDesc, RmsNormLayerDesc, Rope,
-    SgfMetadataEncoderDesc, TransformerAttentionDesc, TransformerFfnDesc, TransformerRmsNormDesc,
+    NestedBottleneckResidualBlockDesc, ResidualBlockDesc, RmsNormLayerDesc, SgfMetadataEncoderDesc,
     TrunkTip,
 };
+
+/// The type of a tensor's values. `MPSDataType`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Float {
+    F32,
+    F16,
+}
 
 /// A function of one tensor, elementwise.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,17 +87,21 @@ pub(crate) enum Input {
 }
 
 /// The MPSGraph operations KataGo's Metal backend uses. A shape's `-1` is the batch (in
-/// `input`) or the size left over (in `reshape`). All tensors are f32 but the result of
-/// `less`, which only `select` takes.
+/// `input`) or the size left over (in `reshape`). The tensors one operation takes are of the same
+/// type, which its result has too, but that of `less`, which only `select` takes.
 pub(crate) trait Ops {
     /// A tensor of the graph.
     type T: Clone;
-    /// `placeholder`.
+    /// `placeholder`, in f32.
     fn input(&mut self, which: Input, shape: &[isize]) -> Self::T;
-    /// `constant(data, shape)`.
-    fn constant(&mut self, data: &[f32], shape: &[usize]) -> Self::T;
+    /// The type of `x`'s values.
+    fn float(&self, x: &Self::T) -> Float;
+    /// `cast`.
+    fn cast(&mut self, x: &Self::T, to: Float) -> Self::T;
+    /// `MPSGraph.floatConstant`: `data` converted to `float`.
+    fn constant(&mut self, data: &[f32], shape: &[usize], float: Float) -> Self::T;
     /// `constant(scalar)`.
-    fn scalar(&mut self, value: f64) -> Self::T;
+    fn scalar(&mut self, value: f64, float: Float) -> Self::T;
     /// `convolution2D` with stride 1, no dilation, `TF_SAME` padding, NCHW data and OIHW
     /// weights.
     fn conv2d(&mut self, x: &Self::T, weights: &Self::T) -> Self::T;
@@ -104,6 +125,10 @@ pub(crate) trait Ops {
     fn concat(&mut self, xs: &[Self::T], axis: usize) -> Self::T;
     /// `sliceTensor`.
     fn slice(&mut self, x: &Self::T, axis: usize, start: usize, len: usize) -> Self::T;
+    /// `split(splitSizes)`: `x` cut along `axis` into parts of `sizes`.
+    fn split(&mut self, x: &Self::T, sizes: &[usize], axis: usize) -> Vec<Self::T>;
+    /// `reverse`, along one axis.
+    fn reverse(&mut self, x: &Self::T, axis: usize) -> Self::T;
     /// `softMax`.
     fn softmax(&mut self, x: &Self::T, axis: usize) -> Self::T;
 }
@@ -131,9 +156,14 @@ struct Builder<'o, O: Ops> {
     o: &'o mut O,
     nn_x: usize,
     nn_y: usize,
+    /// In the type of the part of the net being built: that of the trunk, then f32 in the heads.
     mask: O::T,
+    /// In f32, as the other values computed from the mask.
     mask_sum: O::T,
     mask_sum_sqrt_s14_m01: O::T,
+    /// Every board fills the net (`requireMaxBoardSize`), so the mask is all ones and what it
+    /// only multiplies by, lowers or biases is left out. `optimizeIdentityMask`.
+    exact: bool,
 }
 
 /// Converts a channel count from the model file.
@@ -146,8 +176,14 @@ fn s(c: usize) -> isize {
     isize::try_from(c).unwrap_or(isize::MAX)
 }
 
-/// Builds the whole net for `nn_x × nn_y` boards. `MPSGraphModelHandle.init` with
-/// `optimizeIdentityMask` false.
+/// Builds the whole net for `nn_x × nn_y` boards. `MPSGraphModelHandle.init`, with
+/// `optimizeIdentityMask` if `exact`: every board then fills the net, the values computed from
+/// the mask are constants, and the batch norms, the pooling's maximum and the transformer blocks
+/// leave the mask out.
+///
+/// With `float` f16, the trunk runs in f16, but for the sums in its global pooling and RMSNorm,
+/// and Mish, which run in f32. The heads stay in f32: they cost little, and the search uses their
+/// outputs. As KataGo's Metal backend, this does not apply scale 8.
 ///
 /// # Errors
 ///
@@ -158,6 +194,8 @@ pub(crate) fn build<O: Ops>(
     desc: &ModelDesc,
     nn_x: usize,
     nn_y: usize,
+    float: Float,
+    exact: bool,
 ) -> Result<Outputs<O::T>, String> {
     check_activations(desc)?;
     let (sx, sy) = (s(nn_x), s(nn_y));
@@ -169,24 +207,27 @@ pub(crate) fn build<O: Ops>(
     let meta = (desc.num_input_meta_channels > 0)
         .then(|| o.input(Input::Meta, &[-1, s(n(desc.num_input_meta_channels)), 1, 1]));
     let mask = o.input(Input::Mask, &[-1, 1, sy, sx]);
-    // MaskSumLayer, MaskSumSqrtS14M01Layer and MaskSumSqrtS14M01SquareS01Layer.
-    let mask_sum = o.reduce(Reduce::Sum, &mask, &[2, 3]);
-    let sqrt = o.unary(Unary::Sqrt, &mask_sum);
-    let fourteen = o.scalar(14.0);
-    let tenth = o.scalar(0.1);
-    let sub = o.binary(Binary::Sub, &sqrt, &fourteen);
-    let mask_sum_sqrt_s14_m01 = o.binary(Binary::Mul, &sub, &tenth);
-    let sq = o.unary(Unary::Square, &mask_sum_sqrt_s14_m01);
-    let mask_sum_sqrt_s14_m01_square_s01 = o.binary(Binary::Sub, &sq, &tenth);
+    let (mask_sum, mask_sum_sqrt_s14_m01, mask_sum_sqrt_s14_m01_square_s01) = if exact {
+        mask_sums_of_a_full_board(o, nn_x * nn_y)
+    } else {
+        mask_sums(o, &mask)
+    };
+    let input = cast_if_needed(o, &input, float);
+    let global = cast_if_needed(o, &global, float);
+    let meta = meta.map(|m| cast_if_needed(o, &m, float));
+    let trunk_mask = cast_if_needed(o, &mask, float);
     let mut b = Builder {
         o,
         nn_x,
         nn_y,
-        mask,
+        mask: trunk_mask,
         mask_sum,
         mask_sum_sqrt_s14_m01,
+        exact,
     };
     let trunk = b.trunk(desc, &input, &global, meta.as_ref())?;
+    let trunk = cast_if_needed(b.o, &trunk, Float::F32);
+    b.mask = mask;
     let (policy, pass) = b.policy_head(desc, &trunk)?;
     let (value, score, ownership) =
         b.value_head(desc, &trunk, &mask_sum_sqrt_s14_m01_square_s01)?;
@@ -199,8 +240,56 @@ pub(crate) fn build<O: Ops>(
     })
 }
 
-/// Refuses what `metalbackend.cpp` `activationLayerDescToSwift` refuses: Mish scale 8 (the
-/// MPSGraph Mish assumes f32 without the scale).
+/// `MaskSumLayer`, `MaskSumSqrtS14M01Layer` and `MaskSumSqrtS14M01SquareS01Layer` from the
+/// mask: the board's area, `(sqrt(area) - 14) × 0.1`, and its square less 0.1, in f32.
+fn mask_sums<O: Ops>(o: &mut O, mask: &O::T) -> (O::T, O::T, O::T) {
+    let mask_sum = o.reduce(Reduce::Sum, mask, &[2, 3]);
+    let sqrt = o.unary(Unary::Sqrt, &mask_sum);
+    let fourteen = o.scalar(14.0, Float::F32);
+    let tenth = o.scalar(0.1, Float::F32);
+    let sub = o.binary(Binary::Sub, &sqrt, &fourteen);
+    let sqrt_s14_m01 = o.binary(Binary::Mul, &sub, &tenth);
+    let sq = o.unary(Unary::Square, &sqrt_s14_m01);
+    let square_s01 = o.binary(Binary::Sub, &sq, &tenth);
+    (mask_sum, sqrt_s14_m01, square_s01)
+}
+
+/// The same three as constants, for boards that all fill a net of `area` points: the layers'
+/// initializers for `optimizeIdentityMask`, which compute them in double precision.
+fn mask_sums_of_a_full_board<O: Ops>(o: &mut O, area: usize) -> (O::T, O::T, O::T) {
+    #[expect(clippy::cast_precision_loss, reason = "a board's area, at most 361")]
+    let area = area as f64;
+    let sqrt_s14_m01 = (area.sqrt() - 14.0) * 0.1;
+    let square_s01 = sqrt_s14_m01 * sqrt_s14_m01 - 0.1;
+    (
+        o.scalar(area, Float::F32),
+        o.scalar(sqrt_s14_m01, Float::F32),
+        o.scalar(square_s01, Float::F32),
+    )
+}
+
+/// `x` in `to`. `MPSGraph.castIfNeeded`.
+fn cast_if_needed<O: Ops>(o: &mut O, x: &O::T, to: Float) -> O::T {
+    if o.float(x) == to {
+        x.clone()
+    } else {
+        o.cast(x, to)
+    }
+}
+
+/// Refuses a dilated convolution, which KataGo's MPSGraph layer would compute without the
+/// dilation. `metalbackend.cpp` `convLayerDescToSwift`.
+fn check_dilation(d: &ConvLayerDesc) -> Result<(), String> {
+    if d.dilation_x != 1 || d.dilation_y != 1 {
+        return Err(format!(
+            "{}: a dilated convolution is not supported by the Metal backend",
+            d.name
+        ));
+    }
+    Ok(())
+}
+
+/// Refuses what `metalbackend.cpp` `activationLayerDescToSwift` refuses: Mish scale 8.
 fn check_activations(desc: &ModelDesc) -> Result<(), String> {
     fn blocks(bs: &[Block], acts: &mut Vec<Activation>) {
         for b in bs {
@@ -248,12 +337,8 @@ fn check_activations(desc: &ModelDesc) -> Result<(), String> {
 impl<O: Ops> Builder<'_, O> {
     /// `ConvLayer`.
     fn conv(&mut self, x: &O::T, d: &ConvLayerDesc) -> Result<O::T, String> {
-        if d.dilation_x != 1 || d.dilation_y != 1 {
-            return Err(format!(
-                "{}: a dilated convolution is not supported by the Metal backend",
-                d.name
-            ));
-        }
+        check_dilation(d)?;
+        let float = self.o.float(x);
         let w = self.o.constant(
             &d.weights,
             &[
@@ -262,6 +347,7 @@ impl<O: Ops> Builder<'_, O> {
                 n(d.conv_y_size),
                 n(d.conv_x_size),
             ],
+            float,
         );
         Ok(self.o.conv2d(x, &w))
     }
@@ -269,37 +355,49 @@ impl<O: Ops> Builder<'_, O> {
     /// `BatchNormLayer`: the merged scale and bias, then the mask.
     fn bn(&mut self, x: &O::T, d: &BatchNormLayerDesc) -> O::T {
         let shape = [1, n(d.num_channels), 1, 1];
-        let scale = self.o.constant(&d.merged_scale, &shape);
-        let bias = self.o.constant(&d.merged_bias, &shape);
+        let float = self.o.float(x);
+        let scale = self.o.constant(&d.merged_scale, &shape, float);
+        let bias = self.o.constant(&d.merged_bias, &shape, float);
         let scaled = self.o.binary(Binary::Mul, x, &scale);
         let normalized = self.o.binary(Binary::Add, &scaled, &bias);
+        if self.exact {
+            return normalized;
+        }
         self.o.binary(Binary::Mul, &normalized, &self.mask)
     }
 
-    /// `ActivationLayer`, with `MPSGraph.mish` and `MPSGraph.silu`.
+    /// `ActivationLayer`, with `MPSGraph.silu`.
     fn act(&mut self, x: &O::T, a: Activation) -> O::T {
-        let o = &mut *self.o;
         match a {
-            Activation::Relu => o.unary(Unary::Relu, x),
-            Activation::Mish | Activation::MishScale8 => {
-                // x * tanh(softplus(x)), softplus(x) = x past 20 (f32).
-                let threshold = o.scalar(20.0);
-                let min = o.binary(Binary::Min, x, &threshold);
-                let exp = o.unary(Unary::Exp, &min);
-                let one = o.scalar(1.0);
-                let add = o.binary(Binary::Add, &exp, &one);
-                let log = o.unary(Unary::Log, &add);
-                let less = o.less(x, &threshold);
-                let softplus = o.select(&less, &log, x);
-                let tanh = o.unary(Unary::Tanh, &softplus);
-                o.binary(Binary::Mul, x, &tanh)
-            }
+            Activation::Relu => self.o.unary(Unary::Relu, x),
+            Activation::Mish | Activation::MishScale8 => self.mish(x),
             Activation::Silu => {
-                let sig = o.unary(Unary::Sigmoid, x);
-                o.binary(Binary::Mul, x, &sig)
+                let sig = self.o.unary(Unary::Sigmoid, x);
+                self.o.binary(Binary::Mul, x, &sig)
             }
             Activation::Identity => x.clone(),
         }
+    }
+
+    /// `MPSGraph.mish`: `x * tanh(softplus(x))`, always in f32, since `log(1 + exp(x))` loses most
+    /// of its precision for negative `x` in f16.
+    fn mish(&mut self, x: &O::T) -> O::T {
+        /// Above it, `softplus(x)` is `x` to within f32's rounding.
+        const THRESHOLD: f64 = 20.0;
+        let o = &mut *self.o;
+        let float = o.float(x);
+        let x = cast_if_needed(o, x, Float::F32);
+        let threshold = o.scalar(THRESHOLD, Float::F32);
+        let min = o.binary(Binary::Min, &x, &threshold);
+        let exp = o.unary(Unary::Exp, &min);
+        let one = o.scalar(1.0, Float::F32);
+        let add = o.binary(Binary::Add, &exp, &one);
+        let log = o.unary(Unary::Log, &add);
+        let less = o.less(&x, &threshold);
+        let softplus = o.select(&less, &log, &x);
+        let tanh = o.unary(Unary::Tanh, &softplus);
+        let y = o.binary(Binary::Mul, &x, &tanh);
+        cast_if_needed(o, &y, float)
     }
 
     /// `BatchNormLayer` then `ActivationLayer`.
@@ -310,16 +408,17 @@ impl<O: Ops> Builder<'_, O> {
 
     /// `MatMulLayer`: `x` as `[-1, in]` times the `[in, out]` weights.
     fn matmul(&mut self, x: &O::T, d: &MatMulLayerDesc) -> O::T {
-        let w = self
-            .o
-            .constant(&d.weights, &[n(d.in_channels), n(d.out_channels)]);
+        let float = self.o.float(x);
+        let shape = [n(d.in_channels), n(d.out_channels)];
+        let w = self.o.constant(&d.weights, &shape, float);
         let x = self.o.reshape(x, &[-1, s(n(d.in_channels))]);
         self.o.matmul(&x, &w)
     }
 
     /// `MatBiasLayer`.
     fn mat_bias(&mut self, x: &O::T, d: &MatBiasLayerDesc) -> O::T {
-        let w = self.o.constant(&d.weights, &[1, n(d.num_channels)]);
+        let float = self.o.float(x);
+        let w = self.o.constant(&d.weights, &[1, n(d.num_channels)], float);
         self.o.binary(Binary::Add, x, &w)
     }
 
@@ -330,7 +429,7 @@ impl<O: Ops> Builder<'_, O> {
     }
 
     /// The mean over the board and the mean scaled by the board's size, the first two
-    /// channel groups of both pooling layers.
+    /// channel groups of both pooling layers, for `x` in f32.
     fn means(&mut self, x: &O::T) -> (O::T, O::T) {
         let sum = self.o.reduce(Reduce::Sum, x, &[2, 3]);
         let mean = self.o.binary(Binary::Div, &sum, &self.mask_sum);
@@ -341,17 +440,26 @@ impl<O: Ops> Builder<'_, O> {
     }
 
     /// `GlobalPoolingLayer`: mean, scaled mean, and the max over the board (positions off
-    /// the board lowered by 1).
+    /// the board lowered by 1). Pools in f32, since a sum over the board can lose precision or
+    /// overflow in f16.
     fn gpool(&mut self, x: &O::T) -> O::T {
-        let (mean, mean_mask) = self.means(x);
-        let one = self.o.scalar(1.0);
-        let mask_m1 = self.o.binary(Binary::Sub, &self.mask, &one);
-        let added = self.o.binary(Binary::Add, x, &mask_m1);
-        let max = self.o.reduce(Reduce::Max, &added, &[2, 3]);
-        self.o.concat(&[mean, mean_mask, max], 1)
+        let float = self.o.float(x);
+        let x = cast_if_needed(self.o, x, Float::F32);
+        let (mean, mean_mask) = self.means(&x);
+        let max = if self.exact {
+            self.o.reduce(Reduce::Max, &x, &[2, 3])
+        } else {
+            let one = self.o.scalar(1.0, Float::F32);
+            let mask = cast_if_needed(self.o, &self.mask, Float::F32);
+            let mask_m1 = self.o.binary(Binary::Sub, &mask, &one);
+            let added = self.o.binary(Binary::Add, &x, &mask_m1);
+            self.o.reduce(Reduce::Max, &added, &[2, 3])
+        };
+        let pooled = self.o.concat(&[mean, mean_mask, max], 1);
+        cast_if_needed(self.o, &pooled, float)
     }
 
-    /// `GlobalPoolingValueLayer`.
+    /// `GlobalPoolingValueLayer`, in the value head, which is in f32.
     fn gpool_value(&mut self, x: &O::T, mask_sum_sqrt_s14_m01_square_s01: &O::T) -> O::T {
         let (mean, mean_mask) = self.means(x);
         let mean_square = self
@@ -397,235 +505,73 @@ impl<O: Ops> Builder<'_, O> {
         Ok(self.o.binary(Binary::Add, x, &f))
     }
 
-    /// `BlockStack`.
+    /// `BlockStack`: each run of blocks that can be computed by rows of tokens (`tokens`)
+    /// changes layout only at its ends.
     fn blocks(&mut self, x: &O::T, blocks: &[Block]) -> Result<O::T, String> {
         let mut x = x.clone();
-        for b in blocks {
-            x = match b {
+        let mut token_mask = None;
+        let mut i = 0;
+        while i < blocks.len() {
+            let run = blocks[i..]
+                .iter()
+                .take_while(|b| tokens::supports(b))
+                .count();
+            if run > 0 {
+                let mask = match token_mask.take() {
+                    Some(m) => m,
+                    None => self.token_mask(),
+                };
+                x = self.token_run(&x, &blocks[i..i + run], &mask)?;
+                token_mask = Some(mask);
+                i += run;
+                continue;
+            }
+            x = match &blocks[i] {
                 Block::Ordinary(d) => self.residual(&x, d)?,
                 Block::GlobalPooling(d) => self.gpool_block(&x, d)?,
                 Block::NestedBottleneck(d) => self.nested(&x, d)?,
-                Block::TransformerAttention(d) => self.attention(&x, d),
-                Block::TransformerFfn(d) => self.ffn(&x, d)?,
+                Block::TransformerAttention(_) | Block::TransformerFfn(_) => {
+                    unreachable!("tokens::supports every transformer block")
+                }
             };
+            i += 1;
         }
         Ok(x)
     }
 
-    /// `TransformerRMSNormLayer`: over the channels at each position, then the mask.
-    fn transformer_rms_norm(&mut self, x: &O::T, d: &TransformerRmsNormDesc) -> O::T {
-        let c = n(d.num_channels);
-        let o = &mut *self.o;
-        let sq = o.unary(Unary::Square, x);
-        let sum_sq = o.reduce(Reduce::Sum, &sq, &[1]);
-        let inv_c = o.scalar(1.0 / c as f64);
-        let mean_sq = o.binary(Binary::Mul, &sum_sq, &inv_c);
-        let eps = o.scalar(f64::from(d.epsilon));
-        let plus = o.binary(Binary::Add, &mean_sq, &eps);
-        let denom = o.unary(Unary::Sqrt, &plus);
-        let normalized = o.binary(Binary::Div, x, &denom);
-        let w = o.constant(&d.weight, &[1, c, 1, 1]);
-        let scaled = o.binary(Binary::Mul, &normalized, &w);
-        o.binary(Binary::Mul, &scaled, &self.mask)
-    }
-
-    /// `TrunkRMSNormLayer`, the trunk tip's RMSNorm with its activation.
+    /// `TrunkRMSNormLayer`, the trunk tip's RMSNorm with its activation. The sum of squares is in
+    /// f32, since it can overflow f16, and so is the division by its root: a position off the
+    /// board, whose sum is 0, could overflow to infinity there, and the mask would make it NaN.
     fn trunk_rms_norm(&mut self, x: &O::T, d: &RmsNormLayerDesc, a: Activation) -> O::T {
         let c = n(d.num_channels);
-        let mask = self.mask.clone();
         let o = &mut *self.o;
-        let masked = o.binary(Binary::Mul, x, &mask);
+        let float = o.float(x);
+        let mask = cast_if_needed(o, &self.mask, Float::F32);
+        let x = cast_if_needed(o, x, Float::F32);
+        let masked = o.binary(Binary::Mul, &x, &mask);
         let sq = o.unary(Unary::Square, &masked);
         let mean_sq = if d.spatial {
             let sum_sq = o.reduce(Reduce::Sum, &sq, &[1, 2, 3]);
             let count = o.reduce(Reduce::Sum, &mask, &[1, 2, 3]);
-            let c = o.scalar(c as f64);
+            let c = o.scalar(c as f64, Float::F32);
             let total = o.binary(Binary::Mul, &count, &c);
             o.binary(Binary::Div, &sum_sq, &total)
         } else {
             let sum_sq = o.reduce(Reduce::Sum, &sq, &[1]);
-            let inv_c = o.scalar(1.0 / c as f64);
+            let inv_c = o.scalar(1.0 / c as f64, Float::F32);
             o.binary(Binary::Mul, &sum_sq, &inv_c)
         };
-        let eps = o.scalar(f64::from(d.epsilon));
+        let eps = o.scalar(f64::from(d.epsilon), Float::F32);
         let plus = o.binary(Binary::Add, &mean_sq, &eps);
         let denom = o.unary(Unary::Sqrt, &plus);
-        let normalized = o.binary(Binary::Div, x, &denom);
-        let gamma = o.constant(&d.gamma, &[1, c, 1, 1]);
-        let beta = o.constant(&d.beta, &[1, c, 1, 1]);
+        let normalized = o.binary(Binary::Div, &masked, &denom);
+        let normalized = cast_if_needed(o, &normalized, float);
+        let gamma = o.constant(&d.gamma, &[1, c, 1, 1], float);
+        let beta = o.constant(&d.beta, &[1, c, 1, 1], float);
         let scaled = o.binary(Binary::Mul, &normalized, &gamma);
         let shifted = o.binary(Binary::Add, &scaled, &beta);
         let activated = self.act(&shifted, a);
         self.o.binary(Binary::Mul, &activated, &self.mask)
-    }
-
-    /// `[batch, c, y, x]` as `[batch × y × x, c]`, for the transformer's linear layers.
-    fn rows_of(&mut self, x: &O::T) -> O::T {
-        self.o.transpose(x, &[0, 2, 3, 1])
-    }
-
-    /// `[batch × y × x, c]` back to `[batch, c, y, x]`, masked and added to `source`: the
-    /// end of both transformer blocks.
-    fn masked_residual(&mut self, source: &O::T, rows: &O::T, c: usize) -> O::T {
-        let nhwc = self
-            .o
-            .reshape(rows, &[-1, s(self.nn_y), s(self.nn_x), s(c)]);
-        let nchw = self.o.transpose(&nhwc, &[0, 3, 1, 2]);
-        let masked = self.o.binary(Binary::Mul, &nchw, &self.mask);
-        self.o.binary(Binary::Add, source, &masked)
-    }
-
-    /// `TransformerFFNBlock`: SwiGLU only, as KataGo's Metal backend.
-    fn ffn(&mut self, x: &O::T, d: &TransformerFfnDesc) -> Result<O::T, String> {
-        let Some(gate_desc) = &d.linear_gate else {
-            return Err(format!(
-                "{}: non-SwiGLU transformer FFN not supported in Metal backend",
-                d.name
-            ));
-        };
-        let normed = self.transformer_rms_norm(x, &d.pre_ln);
-        let rows = self.rows_of(&normed);
-        let a = self.matmul(&rows, &d.linear1);
-        let gate = self.matmul(&rows, gate_desc);
-        let sig = self.o.unary(Unary::Sigmoid, &a);
-        let silu = self.o.binary(Binary::Mul, &a, &sig);
-        let h = self.o.binary(Binary::Mul, &silu, &gate);
-        let out = self.matmul(&h, &d.linear2);
-        Ok(self.masked_residual(x, &out, n(d.num_channels)))
-    }
-
-    /// `TransformerAttentionBlock`.
-    fn attention(&mut self, x: &O::T, d: &TransformerAttentionDesc) -> O::T {
-        let (heads, kv_heads) = (n(d.num_heads), n(d.num_kv_heads));
-        let (qhd, vhd) = (n(d.q_head_dim), n(d.v_head_dim));
-        let seq = self.nn_x * self.nn_y;
-        let normed = self.transformer_rms_norm(x, &d.pre_ln);
-        let rows = self.rows_of(&normed);
-        let q = self.matmul(&rows, &d.q_proj);
-        let k = self.matmul(&rows, &d.k_proj);
-        let v = self.matmul(&rows, &d.v_proj);
-        let mut qh = self.heads_of(&q, seq, heads, qhd);
-        let mut kh = self.heads_of(&k, seq, kv_heads, qhd);
-        let vh = self.heads_of(&v, seq, kv_heads, vhd);
-        if !matches!(d.rope, Rope::None) {
-            let pairs = qhd / 2;
-            let (q_cos, q_sin) = self.rope_tables(d, heads, pairs, |h| h * kv_heads / heads);
-            let (k_cos, k_sin) = self.rope_tables(d, kv_heads, pairs, |h| h);
-            qh = self.apply_rope(&qh, &q_cos, &q_sin, heads, pairs);
-            kh = self.apply_rope(&kh, &k_cos, &k_sin, kv_heads, pairs);
-        }
-        let (kh, vh) = if kv_heads == heads {
-            (kh, vh)
-        } else {
-            let group = heads / kv_heads;
-            (
-                self.repeat_kv_heads(&kh, kv_heads, group),
-                self.repeat_kv_heads(&vh, kv_heads, group),
-            )
-        };
-        let o = &mut *self.o;
-        let kt = o.transpose(&kh, &[0, 1, 3, 2]);
-        let scores = o.matmul(&qh, &kt);
-        let scale = o.scalar(1.0 / (qhd as f64).sqrt());
-        let scores = o.binary(Binary::Mul, &scores, &scale);
-        // Keys off the board get (mask - 1) × 1e9 before the softmax (safe in f32 only).
-        let mask_seq = o.reshape(&self.mask, &[-1, 1, 1, s(seq)]);
-        let one = o.scalar(1.0);
-        let big = o.scalar(1.0e9);
-        let m1 = o.binary(Binary::Sub, &mask_seq, &one);
-        let key_bias = o.binary(Binary::Mul, &m1, &big);
-        let scores = o.binary(Binary::Add, &scores, &key_bias);
-        let attn = o.softmax(&scores, 3);
-        let out = o.matmul(&attn, &vh);
-        let heads_last = o.transpose(&out, &[0, 2, 1, 3]);
-        let flat = o.reshape(&heads_last, &[-1, s(heads * vhd)]);
-        let proj = self.matmul(&flat, &d.out_proj);
-        self.masked_residual(x, &proj, n(d.out_proj.out_channels))
-    }
-
-    /// `[batch × seq, heads × dim]` as `[batch, heads, seq, dim]`. `toHeads`.
-    fn heads_of(&mut self, x: &O::T, seq: usize, heads: usize, dim: usize) -> O::T {
-        let r = self.o.reshape(x, &[-1, s(seq), s(heads), s(dim)]);
-        self.o.transpose(&r, &[0, 2, 1, 3])
-    }
-
-    /// Each KV head `group` times in a row, by slices and a concat. `repeatKVHeads`.
-    fn repeat_kv_heads(&mut self, x: &O::T, kv_heads: usize, group: usize) -> O::T {
-        let mut heads = Vec::with_capacity(kv_heads * group);
-        for kv in 0..kv_heads {
-            let head = self.o.slice(x, 1, kv, 1);
-            heads.extend(std::iter::repeat_n(head, group));
-        }
-        self.o.concat(&heads, 1)
-    }
-
-    /// Rotates each pair of a `[batch, heads, seq, 2 × pairs]` tensor. `applyRope`.
-    fn apply_rope(&mut self, x: &O::T, cos: &O::T, sin: &O::T, heads: usize, pairs: usize) -> O::T {
-        let seq = s(self.nn_x * self.nn_y);
-        let (h, p) = (s(heads), s(pairs));
-        let o = &mut *self.o;
-        let x_pairs = o.reshape(x, &[-1, h, seq, p, 2]);
-        let even_shape = [-1, h, seq, p];
-        let e = o.slice(&x_pairs, 4, 0, 1);
-        let x_even = o.reshape(&e, &even_shape);
-        let od = o.slice(&x_pairs, 4, 1, 1);
-        let x_odd = o.reshape(&od, &even_shape);
-        let ec = o.binary(Binary::Mul, &x_even, cos);
-        let os = o.binary(Binary::Mul, &x_odd, sin);
-        let out_even = o.binary(Binary::Sub, &ec, &os);
-        let es = o.binary(Binary::Mul, &x_even, sin);
-        let oc = o.binary(Binary::Mul, &x_odd, cos);
-        let out_odd = o.binary(Binary::Add, &es, &oc);
-        let five = [-1, h, seq, p, 1];
-        let out_even = o.reshape(&out_even, &five);
-        let out_odd = o.reshape(&out_odd, &five);
-        let stacked = o.concat(&[out_even, out_odd], 4);
-        o.reshape(&stacked, &[-1, h, seq, p * 2])
-    }
-
-    /// The cos and sin tables `[1, heads, seq, pairs]` of a block's RoPE, head `h` using the
-    /// frequencies of KV head `kv_of(h)`. `makeRopeTables`.
-    fn rope_tables(
-        &mut self,
-        d: &TransformerAttentionDesc,
-        heads: usize,
-        pairs: usize,
-        kv_of: impl Fn(usize) -> usize,
-    ) -> (O::T, O::T) {
-        let seq = self.nn_x * self.nn_y;
-        let mut cos = vec![0.0f32; heads * seq * pairs];
-        let mut sin = vec![0.0f32; heads * seq * pairs];
-        let pairs_per_dim = pairs / 2;
-        let dim_half = n(d.q_head_dim) / 2;
-        for h in 0..heads {
-            let kvh = kv_of(h);
-            for xy in 0..seq {
-                let (y, x) = ((xy / self.nn_x) as f32, (xy % self.nn_x) as f32);
-                for p in 0..pairs {
-                    let angle = match &d.rope {
-                        Rope::Learnable(freqs) => {
-                            let i = (kvh * pairs + p) * 2;
-                            x * freqs[i] + y * freqs[i + 1]
-                        }
-                        Rope::Fixed(theta) => {
-                            let (pp, coord) = if p < pairs_per_dim {
-                                (p, y)
-                            } else {
-                                (p - pairs_per_dim, x)
-                            };
-                            let freq = 1.0 / theta.powf((2 * pp) as f32 / dim_half as f32);
-                            coord * freq
-                        }
-                        Rope::None => 0.0,
-                    };
-                    let i = (h * seq + xy) * pairs + p;
-                    cos[i] = angle.cos();
-                    sin[i] = angle.sin();
-                }
-            }
-        }
-        let shape = [1, heads, seq, pairs];
-        (self.o.constant(&cos, &shape), self.o.constant(&sin, &shape))
     }
 
     /// `SGFMetadataEncoder`.
@@ -715,6 +661,20 @@ impl<O: Ops> Builder<'_, O> {
     }
 }
 
+/// Refuses a board that does not fill the net, which a net without the mask's work would
+/// compute wrongly without a sign. KataGo checks the first batch
+/// (`MetalProcess::getMetalOutput`, `maskIdentityChecked`); here every batch, so that a later
+/// smaller board is refused too.
+pub(crate) fn check_full_boards(mask: &[f32]) -> Result<(), crate::nn::backend::BackendError> {
+    if mask.iter().all(|&m| m == 1.0) {
+        Ok(())
+    } else {
+        Err(crate::nn::backend::BackendError(
+            "requireMaxBoardSize = true, but a board does not fill the net".to_owned(),
+        ))
+    }
+}
+
 /// The spatial input from the evaluator's NHWC to NCHW, and its channel 0, the mask:
 /// `[batch, c, hw]` and `[batch, hw]`.
 pub(crate) fn to_nchw(spatial: &[f32], batch: usize, c: usize, hw: usize) -> (Vec<f32>, Vec<f32>) {
@@ -752,14 +712,20 @@ impl MpsGraph {
     /// # Errors
     ///
     /// Always: Metal is only on Apple's systems.
-    pub(crate) fn new(desc: &ModelDesc, nn_x: usize, nn_y: usize) -> Result<Self, String> {
-        let _ = (desc, nn_x, nn_y);
+    pub(crate) fn new(
+        desc: &ModelDesc,
+        nn_x: usize,
+        nn_y: usize,
+        pad: PadBatch,
+        float: (Float, bool),
+    ) -> Result<Self, String> {
+        let _ = (desc, nn_x, nn_y, pad, float);
         Err("Metal is only on Apple's systems".to_owned())
     }
 }
 
 #[cfg(not(target_vendor = "apple"))]
-impl Backend for MpsGraph {
+impl ComputeContext for MpsGraph {
     fn name(&self) -> &'static str {
         match self.0 {}
     }
@@ -768,7 +734,14 @@ impl Backend for MpsGraph {
         match self.0 {}
     }
 
-    fn apply(&self, _: &NetInput<'_>) -> Result<NetOutput, BackendError> {
+    fn model_header(&self) -> &ModelHeader {
+        match self.0 {}
+    }
+
+    fn create_handle(
+        self: Arc<Self>,
+        _: &HandleParams,
+    ) -> Result<Box<dyn ComputeHandle>, BackendError> {
         match self.0 {}
     }
 }

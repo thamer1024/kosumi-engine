@@ -1,4 +1,4 @@
-//! Compares this engine's responses with responses saved from the C++ KataGo 1.18.1
+//! Compares this engine's responses with responses saved from the C++ KataGo 1.19.0
 //! analysis engine by `tools/capture-analysis.sh`.
 
 use std::path::{Path, PathBuf};
@@ -143,7 +143,7 @@ fn start_reports_this_engine() {
     assert_eq!(info.engine_name, "kosumi-engine");
     // The version a caller reads before starting is the one the started engine reports.
     assert_eq!(info.engine_version, ENGINE_VERSION);
-    assert_eq!(info.katago_version, "1.18.1");
+    assert_eq!(info.katago_version, "1.19.0");
 }
 
 /// `Auto` starts on a backend built in; built for the CPU alone, on the CPU, with nothing
@@ -374,8 +374,7 @@ fn compare_search_answers_on(name: &str, overrides: &str, model: Option<&str>, h
     let lines = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&lines);
     let mut args = engine_args();
-    // One argument, as tools/capture-analysis.sh gives KataGo: each argument adds a note to
-    // the config's name in error messages.
+    // One argument, as tools/capture-analysis.sh gives KataGo.
     args.override_configs[0] = format!("{}, {overrides}", args.override_configs[0]);
     if let Some(model) = model {
         args.model = repo_root().join("reference/model").join(model);
@@ -522,6 +521,13 @@ fn human_root_answers() {
     );
 }
 
+/// Searches with one player modeled as searching with few visits (`visitCapContempt` and
+/// `visitCapContemptPla`), past the cap, and the errors of these settings.
+#[test]
+fn visit_cap_answers() {
+    compare_search_answers("visit_cap", DETERMINISTIC_SEARCH);
+}
+
 /// Searches of 8 visits that follow the human model's policy at the root and in the tree,
 /// with weightful and weightless visits and the human cpuct (`humanSL*ExploreProb*`,
 /// `humanSLCpuct*`).
@@ -542,6 +548,46 @@ fn human_chosen_move_answers() {
         "human_chosen",
         "numSearchThreadsPerAnalysisThread=1, nnRandomize=false, forDeterministicTesting=true",
         true,
+    );
+}
+
+/// The answers to one request with settings added to the config.
+fn answers_with(overrides: &str, request: &str) -> Vec<serde_json::Value> {
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&lines);
+    let mut args = engine_args();
+    args.override_configs[0] = format!("{}, {overrides}", args.override_configs[0]);
+    let (engine, _info) =
+        Engine::start(&args, move |line| sink.lock().unwrap().push(line)).unwrap();
+    engine.send(request);
+    engine.finish();
+    let lines = lines.lock().unwrap();
+    lines
+        .iter()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+/// A human SL profile in the config that no model takes is warned about at startup only, and
+/// does not make other `overrideSettings` fail.
+#[test]
+fn overrides_do_not_fail_for_the_configs_human_sl_profile() {
+    let answers = answers_with(
+        "humanSLProfile=rank_5k",
+        r#"{"id":"q","moves":[],"rules":"japanese","boardXSize":9,"boardYSize":9,"maxVisits":1,"overrideSettings":{"cpuctExploration":1.0}}"#,
+    );
+    assert_eq!(answers.len(), 1);
+    assert!(answers[0].get("rootInfo").is_some(), "{answers:?}");
+}
+
+/// `warnUnusedFields=false` also turns off the check for typos in the actions' fields.
+#[test]
+fn the_typo_check_can_be_turned_off() {
+    let request = r#"{"id":"t","action":"terminate","terminateId":"x","turnNumber":[1]}"#;
+    let answers = answers_with("warnUnusedFields=false", request);
+    assert_eq!(
+        answers,
+        [serde_json::from_str::<serde_json::Value>(request).unwrap()]
     );
 }
 
@@ -608,6 +654,69 @@ fn queue_order_answers() {
         "numAnalysisThreads=1, numSearchThreadsPerAnalysisThread=1, nnRandomize=false, \
          forDeterministicTesting=true",
     );
+}
+
+/// `focusMoves`, `focusWeights` and `focusProb` in queries, and `set_focus` on queries that
+/// wait in the queue: for some of the turns, to cancel a focus, and with a move off the board,
+/// which changes nothing. The first query keeps the one analysis thread busy meanwhile.
+#[test]
+fn focus_answers() {
+    compare_search_answers(
+        "focus",
+        "numAnalysisThreads=1, numSearchThreadsPerAnalysisThread=1, nnRandomize=false, \
+         wideRootNoise=0, forDeterministicTesting=true",
+    );
+}
+
+/// The visits of the four corners in an answer: under the empty board's symmetries, a focus on
+/// A1 may be reported as another corner.
+fn corner_visits(answer: &serde_json::Value) -> i64 {
+    answer["moveInfos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| ["A1", "A9", "J1", "J9"].contains(&m["move"].as_str().unwrap()))
+        .map(|m| m["visits"].as_i64().unwrap())
+        .sum()
+}
+
+/// A `set_focus` reaches a search that has begun: the move it names, which the search avoids
+/// by itself, then gets more visits than the whole search had before.
+#[test]
+fn set_focus_reaches_a_running_search() {
+    /// Long enough for the slowest machine; the test ends as soon as the reports show it.
+    const LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (engine, _info) = Engine::start(&engine_args(), move |line| {
+        // The test has ended if nothing receives.
+        let _ = tx.send(line);
+    })
+    .unwrap();
+    let next_report = || loop {
+        let answer: serde_json::Value =
+            serde_json::from_str(&rx.recv_timeout(LIMIT).unwrap()).unwrap();
+        if answer["isDuringSearch"] == true {
+            break answer;
+        }
+    };
+    engine.send(
+        r#"{"id":"long","moves":[],"rules":"japanese","komi":6.5,"boardXSize":9,"boardYSize":9,"maxVisits":1000000,"reportDuringSearchEvery":0.1}"#,
+    );
+    let before = next_report();
+    let visits_before = before["rootInfo"]["visits"].as_i64().unwrap();
+    assert!(corner_visits(&before) <= visits_before / 2, "{before}");
+    engine.send(
+        r#"{"id":"focus","action":"set_focus","targetId":"long","focusMoves":["A1"],"focusProb":0.99}"#,
+    );
+    let start = std::time::Instant::now();
+    while corner_visits(&next_report()) <= visits_before {
+        assert!(
+            start.elapsed() < LIMIT,
+            "the focus did not reach the search"
+        );
+    }
+    engine.send(r#"{"id":"stop","action":"terminate","terminateId":"long"}"#);
+    engine.finish();
 }
 
 /// A `terminate` stops a search that has begun, which then answers with what it has.

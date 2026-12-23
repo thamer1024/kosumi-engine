@@ -1,6 +1,6 @@
 //! The neural net's input features and the cache hash of a position.
 //!
-//! KataGo 1.18.1 `cpp/neuralnet/nninputs.h` and `nninputs.cpp`: `NNPos`, `MiscNNInputParams`,
+//! KataGo 1.19.0 `cpp/neuralnet/nninputs.h` and `nninputs.cpp`: `NNPos`, `MiscNNInputParams`,
 //! `NNInputs::getHash` and `NNInputs::fillRowV7`. Models of versions 8 to 17 all take inputs
 //! version 7, the only one ported.
 
@@ -108,7 +108,7 @@ impl Default for MiscNNInputParams {
     }
 }
 
-// KataGo 1.18.1 `nninputs.cpp`, `MiscNNInputParams::ZOBRIST_*`.
+// KataGo 1.19.0 `nninputs.cpp`, `MiscNNInputParams::ZOBRIST_*`.
 const ZOBRIST_CONSERVATIVE_PASS: Hash128 =
     Hash128::new(0x0c2b_96f4_b8ae_2da9, 0x5a14_dee2_08fe_c0ed);
 const ZOBRIST_FRIENDLY_PASS: Hash128 = Hash128::new(0xe750_505a_66f7_c5c2, 0x7a83_139b_f632_d6c4);
@@ -181,9 +181,11 @@ pub fn nn_hash(
         if hist.should_suppress_end_game_from_friendly_pass(board, next_player) {
             hash ^= ZOBRIST_FRIENDLY_PASS;
         }
-        if params.enable_passing_hacks {
-            hash ^= ZOBRIST_PASSING_HACKS;
-        }
+    }
+    // Passing hacks change the inputs at a game or phase end, and cap the pass policy in every
+    // position.
+    if params.enable_passing_hacks {
+        hash ^= ZOBRIST_PASSING_HACKS;
     }
     if hist.is_game_finished || hist.is_past_normal_phase_end {
         hash ^= zobrist().game_is_over;
@@ -375,7 +377,7 @@ pub fn fill_row_v7(
     // Features 20, 21: stones when the second encore started.
     if hist.encore_phase >= 2 {
         for loc in board.locs() {
-            let c = hist.second_encore_start_colors()[loc.i()];
+            let c = hist.scoring_state.second_encore_start_colors[loc.i()];
             if c == pla {
                 row.set(to_pos(loc), 20, 1.0);
             } else if c == opp {
@@ -469,7 +471,7 @@ fn fill_area(
             row.set(pos, 19, 1.0);
             board_score_for_pla -= 1;
         } else if hist.rules.scoring_rule == ScoringRule::Territory {
-            let start = hist.second_encore_start_colors()[loc.i()];
+            let start = hist.scoring_state.second_encore_start_colors[loc.i()];
             if board.color(loc) == pla && start == pla {
                 row.set(pos, 18, 1.0);
                 board_score_for_pla += 1;
@@ -535,9 +537,11 @@ fn fill_history(
     }
     let moves = &hist.move_history;
     debug_assert!(moves.len() as i64 >= i64::from(hist.num_approx_valid_turns_this_phase()));
-    // Changing phase wipes history by capping it.
+    debug_assert!(moves.len() as i64 >= i64::from(hist.num_consec_valid_turns_this_game()));
+    // Changing phase wipes history by capping it, and so does a move that broke a rule.
     let amount = max_turns
         .min(hist.num_approx_valid_turns_this_phase())
+        .min(hist.num_consec_valid_turns_this_game())
         .max(0) as usize;
     let mut included = 0;
     for i in 0..amount.min(5) {
@@ -608,7 +612,7 @@ fn fill_globals(
         row_global[15] = 1.0;
         row_global[16] = (0.5 * params.playout_doubling_advantage) as f32;
     }
-    if hist.has_button {
+    if hist.scoring_state.has_button {
         row_global[17] = 1.0;
     }
     // Komi parity as a triangle wave, peaking half a point above the komis that allow a draw.

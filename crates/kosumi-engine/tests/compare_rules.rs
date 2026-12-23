@@ -1,4 +1,4 @@
-//! Compares rule parsing with KataGo 1.18.1 (`tools/cpp-probe/rules_probe` on
+//! Compares rule parsing with KataGo 1.19.0 (`tools/cpp-probe/rules_probe` on
 //! `tests/data/rules_inputs.txt`, saved in `tests/data/rules_katago.jsonl`).
 
 use std::path::Path;

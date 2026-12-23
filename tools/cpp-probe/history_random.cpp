@@ -1,10 +1,12 @@
-// Plays a random game with KataGo 1.18.1's BoardHistory and prints, after every move, the
+// Plays a random game with KataGo 1.19.0's BoardHistory and prints, after every move, the
 // history state as one JSON line.
 //
-// Usage: history_random SEED SIZE RULES NUMMOVES PASS_PERCENT HANDICAP PREVENT_ENCORE MODES
+// Usage: history_random SEED SIZE RULES NUMMOVES PASS_PERCENT HANDICAP PREVENT_ENCORE MODES RESTART_PERCENT
 //   HANDICAP: number of black moves in a row at the start, with
 //             setAssumeMultipleStartingBlackMovesAreHandicap(true).
 //   MODES: 0..3, bit 0 alwaysComputePassAliveUnderSuicideRules, bit 1 excludeTerritoryAdjacentToAtari.
+//   RESTART_PERCENT: how often the player who just moved moves again, after
+//                    restartWithPlayerToMove, which is how the analysis engine plays such moves.
 // Moves are drawn with Rand(SEED) from hist.isLegal moves that do not fill an own simple eye,
 // or a pass with PASS_PERCENT percent. When no such move is left, 70% of the time any legal
 // move is drawn instead, otherwise it passes.
@@ -57,9 +59,9 @@ static json describe(const Board& board, const BoardHistory& hist) {
   out["scored"] = hist.isScored;
   out["noResult"] = hist.isNoResult;
   out["pastEnd"] = hist.isPastNormalPhaseEnd;
-  out["bonus"] = hist.whiteBonusScore;
+  out["bonus"] = hist.scoringState.whiteBonusScore;
   out["hcBonus"] = hist.whiteHandicapBonusScore;
-  out["button"] = hist.hasButton;
+  out["button"] = hist.scoringState.hasButton;
   out["selfKomi"] = hist.currentSelfKomi(pla, 0.5);
   out["passEndsPhase"] = hist.passWouldEndPhase(board, pla);
   out["passEndsGame"] = hist.passWouldEndGame(board, pla);
@@ -82,12 +84,17 @@ static json describe(const Board& board, const BoardHistory& hist) {
   BoardHistory copy2(hist);
   copy2.endGameIfAllPassAlive(board);
   out["allPassAlive"] = copy2.isGameFinished ? copy2.finalWhiteMinusBlackScore : -1000.0f;
+  BoardHistory start = hist.copyToInitial();
+  out["startBonus"] = start.scoringState.whiteBonusScore;
+  out["startHcBonus"] = start.whiteHandicapBonusScore;
+  out["startButton"] = start.scoringState.hasButton;
+  out["startTurn"] = start.getCurrentTurnNumber();
   return out;
 }
 
 int main(int argc, const char* argv[]) {
-  if(argc != 9) {
-    std::cerr << "Usage: history_random SEED SIZE RULES NUMMOVES PASS_PERCENT HANDICAP PREVENT_ENCORE MODES" << std::endl;
+  if(argc != 10) {
+    std::cerr << "Usage: history_random SEED SIZE RULES NUMMOVES PASS_PERCENT HANDICAP PREVENT_ENCORE MODES RESTART_PERCENT" << std::endl;
     return 2;
   }
   Board::initHash();
@@ -99,6 +106,7 @@ int main(int argc, const char* argv[]) {
   int handicap = Global::stringToInt(argv[6]);
   bool preventEncore = Global::stringToInt(argv[7]) != 0;
   int modesBits = Global::stringToInt(argv[8]);
+  int restartPercent = Global::stringToInt(argv[9]);
   BoardHistoryModes modes((modesBits & 1) != 0, (modesBits & 2) != 0);
 
   Board board(size, size);
@@ -108,6 +116,9 @@ int main(int argc, const char* argv[]) {
   json first = describe(board, hist);
   std::cout << first.dump() << std::endl;
   for(int i = 0; i < numMoves && !hist.isGameFinished; i++) {
+    bool restart = i >= handicap && restartPercent > 0 && (int)rand.nextUInt(100) < restartPercent;
+    if(restart)
+      hist.restartWithPlayerToMove(board, getOpp(hist.presumedNextMovePla));
     Player pla = i < handicap ? P_BLACK : hist.presumedNextMovePla;
     std::vector<Loc> candidates;
     for(int y = 0; y < size; y++)
@@ -139,6 +150,8 @@ int main(int argc, const char* argv[]) {
     json out = describe(board, hist);
     out["move"] = Location::toString(loc, board);
     out["pla"] = PlayerIO::playerToStringShort(pla);
+    if(restart)
+      out["restart"] = true;
     std::cout << out.dump() << std::endl;
   }
   return 0;

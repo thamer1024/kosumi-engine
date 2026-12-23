@@ -1,21 +1,24 @@
 //! Transformer blocks and the RMSNorm trunk tip, on the CPU in 32-bit floats.
 //!
-//! KataGo 1.18.1 `cpp/neuralnet/eigenbackend.cpp`: `TransformerRMSNormLayer`, `RMSNormLayer`,
+//! KataGo 1.19.0 `cpp/neuralnet/eigenbackend.cpp`: `TransformerRMSNormLayer`, `RMSNormLayer`,
 //! `TransformerAttentionBlock` and `TransformerFFNBlock`, and `computeRopeCosSin` in
 //! `cpp/neuralnet/desc.cpp`. Tensors are NHWC, as in the rest of [`super`].
 
 use std::sync::{Arc, Mutex, PoisonError};
 
+use super::super::cpu_kernels::{self, Act, Identity, Isa, Output, Sizes};
 use super::super::desc::{
     Activation, ModelError, RmsNormLayerDesc, Rope, TransformerAttentionDesc, TransformerFfnDesc,
     TransformerRmsNormDesc,
 };
-use super::{Dims, Mask, MatMulLayer, WeightPrecision};
+use super::{Dims, Mask, MatMulLayer, SizedBuf, WeightPrecision};
 
 /// The RMSNorm inside transformer blocks. KataGo `TransformerRMSNormLayer`.
 pub(super) struct TransformerRmsNorm {
     epsilon: f32,
     weight: Vec<f32>,
+    /// Zeros, since this norm has no bias.
+    bias: Vec<f32>,
 }
 
 impl TransformerRmsNorm {
@@ -23,11 +26,13 @@ impl TransformerRmsNorm {
         Self {
             epsilon: desc.epsilon,
             weight: desc.weight.clone(),
+            bias: vec![0.0; desc.weight.len()],
         }
     }
 
     /// Normalizes each position over its channels; zero off the board.
     fn apply(&self, mask: &Mask, input: &[f32], output: &mut [f32]) {
+        let isa = Isa::detect();
         let c = self.weight.len();
         let rows = input.chunks_exact(c).zip(output.chunks_exact_mut(c));
         for ((row_in, row_out), &m) in rows.zip(&mask.mask) {
@@ -35,10 +40,9 @@ impl TransformerRmsNorm {
                 row_out.fill(0.0);
                 continue;
             }
-            let rms = inverse_rms(row_in.iter().fold(0.0, |s, v| s + v * v), c, self.epsilon);
-            for ((o, v), w) in row_out.iter_mut().zip(row_in).zip(&self.weight) {
-                *o = v * rms * w;
-            }
+            let rms = inverse_rms(cpu_kernels::sum_of_squares(isa, row_in), c, self.epsilon);
+            let norm = (&self.weight[..], &self.bias[..]);
+            cpu_kernels::factor_norm_row::<Identity>(isa, row_in, rms, norm, row_out);
         }
     }
 }
@@ -73,43 +77,30 @@ impl RmsNorm {
         }
     }
 
-    /// KataGo `RMSNormLayer::applyActivation`, whose Mish differs in form from
-    /// `ActivationLayer`'s.
-    fn activate(&self, v: f32) -> f32 {
-        match self.activation {
-            Activation::Identity => v,
-            Activation::Relu => v.max(0.0),
-            Activation::Mish => v * (if v < 20.0 { v.exp().ln_1p() } else { v }).tanh(),
-            Activation::Silu => v / (1.0 + (-v).exp()),
-            Activation::MishScale8 => {
-                let y = 8.0 * v;
-                y * (if y < 20.0 { y.exp().ln_1p() } else { y }).tanh() / 8.0
-            }
-        }
+    pub(super) fn apply(&self, d: Dims, mask: &Mask, input: &[f32], output: &mut [f32]) {
+        with_activation!(self.activation, |A| self
+            .apply_rows::<A>(d, mask, input, output));
     }
 
-    pub(super) fn apply(&self, d: Dims, mask: &Mask, input: &[f32], output: &mut [f32]) {
+    /// KataGo `RMSNormLayer::applyRows`.
+    fn apply_rows<A: Act>(&self, d: Dims, mask: &Mask, input: &[f32], output: &mut [f32]) {
+        let isa = Isa::detect();
         let c = self.gamma.len();
-        let area = d.area();
-        for n in 0..d.batch {
-            let span = n * area * c..(n + 1) * area * c;
-            let (rows_in, rows_out) = (&input[span.clone()], &mut output[span]);
-            let mask_n = &mask.mask[n * area..(n + 1) * area];
+        let board = d.area() * c;
+        let boards = input
+            .chunks_exact(board)
+            .zip(output.chunks_exact_mut(board));
+        for ((rows_in, rows_out), mask_n) in boards.zip(mask.mask.chunks_exact(d.area())) {
             // Spatial: one scale over every channel of every position on the board.
             let shared_rms = self.spatial.then(|| {
                 let (mut sum_sq, mut count) = (0.0f32, 0);
                 for (row, &m) in rows_in.chunks_exact(c).zip(mask_n) {
                     if m != 0.0 {
-                        sum_sq = row.iter().fold(sum_sq, |s, v| s + v * v);
+                        sum_sq += cpu_kernels::sum_of_squares(isa, row);
                         count += 1;
                     }
                 }
-                #[expect(
-                    clippy::cast_precision_loss,
-                    reason = "channel and position counts are small"
-                )]
-                let total = count as f32 * c as f32;
-                1.0 / (sum_sq / total + self.epsilon).sqrt()
+                inverse_rms(sum_sq, count * c, self.epsilon)
             });
             let rows = rows_in.chunks_exact(c).zip(rows_out.chunks_exact_mut(c));
             for ((row_in, row_out), &m) in rows.zip(mask_n) {
@@ -118,11 +109,10 @@ impl RmsNorm {
                     continue;
                 }
                 let rms = shared_rms.unwrap_or_else(|| {
-                    inverse_rms(row_in.iter().fold(0.0, |s, v| s + v * v), c, self.epsilon)
+                    inverse_rms(cpu_kernels::sum_of_squares(isa, row_in), c, self.epsilon)
                 });
-                for (i, (o, v)) in row_out.iter_mut().zip(row_in).enumerate() {
-                    *o = self.activate(v * rms * self.gamma[i] + self.beta[i]);
-                }
+                let norm = (&self.gamma[..], &self.beta[..]);
+                cpu_kernels::factor_norm_row::<A>(isa, row_in, rms, norm, row_out);
             }
         }
     }
@@ -204,52 +194,6 @@ impl RopeTables {
     }
 }
 
-/// `dst = lhs × rhs` with explicit strides: element `(i, j)` of a matrix `a` is at
-/// `a[i * a.1 + j * a.2]`.
-fn strided_mat_mul(
-    m: usize,
-    n: usize,
-    k: usize,
-    lhs: (&[f32], usize, usize),
-    rhs: (&[f32], usize, usize),
-    dst: (&mut [f32], usize, usize),
-) {
-    let last = |rows: usize, cols: usize, rs: usize, cs: usize| (rows - 1) * rs + (cols - 1) * cs;
-    assert!(m > 0 && n > 0 && k > 0, "matrix sizes");
-    assert!(
-        last(m, k, lhs.1, lhs.2) < lhs.0.len()
-            && last(k, n, rhs.1, rhs.2) < rhs.0.len()
-            && last(m, n, dst.1, dst.2) < dst.0.len(),
-        "matrix sizes"
-    );
-    let s = |v: usize| isize::try_from(v).expect("a stride");
-    // SAFETY: the assert above keeps every element `gemm` touches inside the slices, and
-    // `dst` does not alias `lhs` or `rhs` because it is borrowed mutably.
-    unsafe {
-        gemm::gemm(
-            m,
-            n,
-            k,
-            dst.0.as_mut_ptr(),
-            s(dst.2),
-            s(dst.1),
-            false,
-            lhs.0.as_ptr(),
-            s(lhs.2),
-            s(lhs.1),
-            rhs.0.as_ptr(),
-            s(rhs.2),
-            s(rhs.1),
-            0.0,
-            1.0,
-            false,
-            false,
-            false,
-            gemm::Parallelism::None,
-        );
-    }
-}
-
 /// Self-attention over the board's positions. KataGo `TransformerAttentionBlock`.
 pub(super) struct AttentionBlock {
     num_heads: usize,
@@ -263,8 +207,65 @@ pub(super) struct AttentionBlock {
     v_proj: MatMulLayer,
     out_proj: MatMulLayer,
     /// The tables for the last board size, which is almost always the evaluator's.
-    rope_tables: Mutex<Option<Arc<RopeTables>>>,
+    rope_tables: Mutex<Option<Arc<RotationTables>>>,
 }
+
+/// [`RopeTables`] ordered `[KV head, or 0 if fixed][position][pair]`, so that the pairs
+/// turned together are next to each other. KataGo `TransformerAttentionBlock::ropeCosTable`.
+struct RotationTables {
+    x_len: usize,
+    y_len: usize,
+    cos: Vec<f32>,
+    sin: Vec<f32>,
+}
+
+impl RotationTables {
+    fn new(tables: &RopeTables, pairs: usize) -> Self {
+        let seq = tables.x_len * tables.y_len;
+        // A head of one channel has no pairs to turn.
+        let reorder = |table: &[f32]| -> Vec<f32> {
+            table
+                .chunks_exact((pairs * seq).max(1))
+                .flat_map(|head| {
+                    (0..seq).flat_map(move |xy| (0..pairs).map(move |p| head[p * seq + xy]))
+                })
+                .collect()
+        };
+        Self {
+            x_len: tables.x_len,
+            y_len: tables.y_len,
+            cos: reorder(&tables.cos),
+            sin: reorder(&tables.sin),
+        }
+    }
+}
+
+/// The channel of the model's Q and K projections that goes to channel `oc` here: RoPE turns
+/// pairs of adjacent channels, which vectorizes better with the first of every pair of a head
+/// before the second of every pair. Only dot products of Q and K matter, so the order within
+/// a head is free. KataGo `TransformerAttentionBlock::getRopeSplitChannel`.
+fn rope_split_channel(rope: &Rope, head_dim: usize, oc: usize) -> usize {
+    if matches!(rope, Rope::None) {
+        return oc;
+    }
+    let pairs = head_dim / 2;
+    let (head, c) = (oc / head_dim, oc % head_dim);
+    let original = if c < pairs {
+        2 * c
+    } else if c < 2 * pairs {
+        2 * (c - pairs) + 1
+    } else {
+        c
+    };
+    head * head_dim + original
+}
+
+/// The queries handled at once, in kernels' worth of rows, so that their scores stay in the L2
+/// cache. KataGo `queryBlockSize`.
+const QUERY_BLOCK_KERNELS: usize = 8;
+/// Added to the scores of keys off the board to keep them from being the largest. KataGo
+/// `keyMaskBias`.
+const OFF_BOARD_BIAS: f32 = -1e30;
 
 /// A positive count from a model file as a `usize`.
 fn count(v: i32) -> usize {
@@ -273,6 +274,7 @@ fn count(v: i32) -> usize {
 
 impl AttentionBlock {
     pub(super) fn new(desc: &TransformerAttentionDesc, p: WeightPrecision) -> Self {
+        let split = |oc| rope_split_channel(&desc.rope, count(desc.q_head_dim), oc);
         Self {
             num_heads: count(desc.num_heads),
             num_kv_heads: count(desc.num_kv_heads),
@@ -280,15 +282,15 @@ impl AttentionBlock {
             v_head_dim: count(desc.v_head_dim),
             rope: desc.rope.clone(),
             pre_ln: TransformerRmsNorm::new(&desc.pre_ln),
-            q_proj: MatMulLayer::with(&desc.q_proj, p),
-            k_proj: MatMulLayer::with(&desc.k_proj, p),
+            q_proj: MatMulLayer::reordered(&desc.q_proj, p, split),
+            k_proj: MatMulLayer::reordered(&desc.k_proj, p, split),
             v_proj: MatMulLayer::with(&desc.v_proj, p),
             out_proj: MatMulLayer::with(&desc.out_proj, p),
             rope_tables: Mutex::new(None),
         }
     }
 
-    fn tables(&self, d: Dims) -> Arc<RopeTables> {
+    fn tables(&self, d: Dims) -> Arc<RotationTables> {
         let mut cached = self
             .rope_tables
             .lock()
@@ -296,90 +298,127 @@ impl AttentionBlock {
         match &*cached {
             Some(t) if t.x_len == d.x_len && t.y_len == d.y_len => Arc::clone(t),
             _ => {
-                let t = Arc::new(RopeTables::new(
-                    &self.rope,
-                    self.q_head_dim / 2,
-                    self.q_head_dim,
-                    d.x_len,
-                    d.y_len,
-                ));
+                let pairs = self.q_head_dim / 2;
+                let t = RopeTables::new(&self.rope, pairs, self.q_head_dim, d.x_len, d.y_len);
+                let t = Arc::new(RotationTables::new(&t, pairs));
                 *cached = Some(Arc::clone(&t));
                 t
             }
         }
     }
 
-    /// Rotates each pair of channels of each head by its position's angle. KataGo's
-    /// `applyRoPE` in `TransformerAttentionBlock::apply`.
-    fn apply_rope(&self, d: Dims, tables: &RopeTables, data: &mut [f32], num_heads: usize) {
+    /// Rotates each pair of channels of each head by its position's angle. KataGo
+    /// `TransformerAttentionBlock::applyRope`.
+    fn apply_rope(&self, d: Dims, tables: &RotationTables, data: &mut [f32], num_heads: usize) {
+        let isa = Isa::detect();
         let (seq, pairs, hd) = (d.area(), self.q_head_dim / 2, self.q_head_dim);
         let learnable = matches!(self.rope, Rope::Learnable(_));
         for (row, values) in data.chunks_exact_mut(num_heads * hd).enumerate() {
             let xy = row % seq;
-            for h in 0..num_heads {
-                let kvh = h * self.num_kv_heads / num_heads;
-                for p in 0..pairs {
-                    let t = if learnable {
-                        (kvh * pairs + p) * seq + xy
-                    } else {
-                        p * seq + xy
-                    };
-                    let (cos, sin) = (tables.cos[t], tables.sin[t]);
-                    let i = h * hd + 2 * p;
-                    let (x0, x1) = (values[i], values[i + 1]);
-                    values[i] = x0 * cos - x1 * sin;
-                    values[i + 1] = x0 * sin + x1 * cos;
-                }
+            for (h, head) in values.chunks_exact_mut(hd).enumerate() {
+                let table_head = if learnable {
+                    h * self.num_kv_heads / num_heads
+                } else {
+                    0
+                };
+                let at = (table_head * seq + xy) * pairs..(table_head * seq + xy + 1) * pairs;
+                cpu_kernels::rotate_pairs(isa, head, &tables.cos[at.clone()], &tables.sin[at]);
             }
         }
     }
 
-    /// Scaled dot-product attention with a softmax over the positions on the board.
-    fn attend(&self, d: Dims, mask: &Mask, q: &[f32], k: &[f32], v: &[f32]) -> Vec<f32> {
+    /// Scaled dot-product attention with a softmax over the positions on the board. KataGo
+    /// `TransformerAttentionBlock::apply`, step 4.
+    fn attend(&self, d: Dims, mask: &Mask, q: &[f32], k: &[f32], v: &[f32]) -> SizedBuf {
+        let isa = Isa::detect();
         let seq = d.area();
         let (qhd, vhd) = (self.q_head_dim, self.v_head_dim);
         let (q_total, k_total) = (self.num_heads * qhd, self.num_kv_heads * qhd);
         let (v_total, out_total) = (self.num_kv_heads * vhd, self.num_heads * vhd);
-        #[expect(clippy::cast_precision_loss, reason = "head dims are small")]
-        let scale = 1.0 / (qhd as f32).sqrt();
         let group = self.num_heads / self.num_kv_heads;
-        let mut out = vec![0.0; d.rows() * out_total];
-        let mut scores = vec![0.0f32; seq * seq];
+        // A whole number of panels of keys, with those past the board masked out.
+        let keys = seq.next_multiple_of(isa.nr());
+        let mut out = SizedBuf::new(d.rows() * out_total);
+        let mut k_packed = SizedBuf::new(cpu_kernels::packed_len(isa, qhd, keys));
+        let mut v_packed = SizedBuf::new(cpu_kernels::packed_len(isa, seq, vhd));
         for n in 0..d.batch {
-            let mask_n = &mask.mask[n * seq..(n + 1) * seq];
-            let (q_n, k_n) = (&q[n * seq * q_total..], &k[n * seq * k_total..]);
-            let v_n = &v[n * seq * v_total..];
+            let key_mask = KeyMask::new(&mask.mask[n * seq..][..seq], keys);
+            let first = n * seq;
             for h in 0..self.num_heads {
                 let kvh = h / group;
-                // scores[qi][ki] = Q[qi] · K[ki]
-                strided_mat_mul(
-                    seq,
-                    seq,
-                    qhd,
-                    (&q_n[h * qhd..], q_total, 1),
-                    (&k_n[kvh * qhd..], 1, k_total),
-                    (&mut scores, seq, 1),
-                );
-                for (row, &mq) in scores.chunks_exact_mut(seq).zip(mask_n) {
-                    softmax_row(row, mq, mask_n, scale);
+                if h % group == 0 {
+                    let k_head = &k[first * k_total + kvh * qhd..];
+                    cpu_kernels::pack_transposed(isa, qhd, seq, &mut k_packed, k_head, k_total);
+                    let v_head = &v[first * v_total + kvh * vhd..];
+                    cpu_kernels::pack_rows(isa, seq, vhd, &mut v_packed, v_head, v_total);
                 }
-                // out[qi] = Σ scores[qi][ki] V[ki]
-                strided_mat_mul(
-                    seq,
-                    vhd,
-                    seq,
-                    (&scores, seq, 1),
-                    (&v_n[kvh * vhd..], v_total, 1),
-                    (&mut out[n * seq * out_total + h * vhd..], out_total, 1),
+                self.attend_head(
+                    &key_mask,
+                    (&q[first * q_total + h * qhd..], q_total),
+                    (&k_packed, &v_packed),
+                    (&mut out[first * out_total + h * vhd..], out_total),
                 );
             }
         }
         out
     }
 
+    /// One head's queries over the packed keys and values, a block of them at a time.
+    fn attend_head(
+        &self,
+        mask: &KeyMask,
+        (q, q_stride): (&[f32], usize),
+        (k_packed, v_packed): (&[f32], &[f32]),
+        (out, out_stride): (&mut [f32], usize),
+    ) {
+        let isa = Isa::detect();
+        let (seq, keys) = (mask.seq, mask.on.len());
+        #[expect(clippy::cast_precision_loss, reason = "head dims are small")]
+        let scale = 1.0 / (self.q_head_dim as f32).sqrt();
+        let block = QUERY_BLOCK_KERNELS * isa.mr();
+        let mut scores = SizedBuf::new(block * keys);
+        for start in (0..seq).step_by(block) {
+            let rows = block.min(seq - start);
+            // scores[qi][ki] = Q[qi] · K[ki]
+            cpu_kernels::multiply(
+                isa,
+                Sizes {
+                    rows,
+                    in_channels: self.q_head_dim,
+                    out_channels: keys,
+                },
+                (&q[start * q_stride..], q_stride),
+                k_packed,
+                (&mut scores, keys),
+                Output::Replace,
+            );
+            let queries = scores.chunks_exact_mut(keys).zip(&mask.on[start..][..rows]);
+            for (row, &on) in queries {
+                if on == 0.0 {
+                    row.fill(0.0);
+                } else {
+                    cpu_kernels::masked_softmax(isa, row, scale, &mask.on, &mask.bias);
+                }
+            }
+            // out[qi] = Σ scores[qi][ki] V[ki]
+            cpu_kernels::multiply(
+                isa,
+                Sizes {
+                    rows,
+                    in_channels: seq,
+                    out_channels: self.v_head_dim,
+                },
+                (&scores, keys),
+                v_packed,
+                (&mut out[start * out_stride..], out_stride),
+                Output::Replace,
+            );
+        }
+    }
+
     /// Adds the block's output to `trunk`.
     pub(super) fn apply(&self, d: Dims, mask: &Mask, trunk: &mut [f32]) {
-        let mut normed = vec![0.0; trunk.len()];
+        let mut normed = SizedBuf::new(trunk.len());
         self.pre_ln.apply(mask, trunk, &mut normed);
         let rows = d.rows();
         let mut q = self.q_proj.apply(rows, &normed);
@@ -396,30 +435,33 @@ impl AttentionBlock {
     }
 }
 
-/// Scales one query's scores and turns them into a softmax over the keys on the board; all
-/// zero for a query off the board.
-fn softmax_row(row: &mut [f32], mask_q: f32, mask: &[f32], scale: f32) {
-    if mask_q == 0.0 {
-        row.fill(0.0);
-        return;
-    }
-    row.iter_mut().for_each(|s| *s *= scale);
-    let max = row
-        .iter()
-        .zip(mask)
-        .filter(|&(_, &m)| m != 0.0)
-        .fold(-1e30f32, |a, (&s, _)| a.max(s));
-    let mut sum = 0.0f32;
-    for (s, &m) in row.iter_mut().zip(mask) {
-        if m != 0.0 {
-            *s = (*s - max).exp();
-            sum += *s;
-        } else {
-            *s = 0.0;
+/// One board's mask over the keys, filled up to whole panels with keys off the board.
+struct KeyMask {
+    /// The positions of the board, before filling up.
+    seq: usize,
+    /// 1 on the board and 0 off it.
+    on: Vec<f32>,
+    /// 0 on the board and [`OFF_BOARD_BIAS`] off it.
+    bias: Vec<f32>,
+}
+
+impl KeyMask {
+    fn new(mask: &[f32], keys: usize) -> Self {
+        let mut on: Vec<f32> = mask
+            .iter()
+            .map(|&m| if m == 0.0 { 0.0 } else { 1.0 })
+            .collect();
+        on.resize(keys, 0.0);
+        let bias = on
+            .iter()
+            .map(|&m| if m == 0.0 { OFF_BOARD_BIAS } else { 0.0 })
+            .collect();
+        Self {
+            seq: mask.len(),
+            on,
+            bias,
         }
     }
-    let inv = 1.0 / sum;
-    row.iter_mut().for_each(|s| *s *= inv);
 }
 
 /// A position-wise SwiGLU feed-forward block. KataGo `TransformerFFNBlock`.
@@ -448,15 +490,13 @@ impl FfnBlock {
 
     /// Adds the block's output to `trunk`.
     pub(super) fn apply(&self, d: Dims, mask: &Mask, trunk: &mut [f32]) {
-        let mut normed = vec![0.0; trunk.len()];
+        let mut normed = SizedBuf::new(trunk.len());
         self.pre_ln.apply(mask, trunk, &mut normed);
         let rows = d.rows();
         let mut hidden = self.linear1.apply(rows, &normed);
         let gate = self.linear_gate.apply(rows, &normed);
         // SwiGLU: SiLU(linear1) × gate.
-        for (a, g) in hidden.iter_mut().zip(&gate) {
-            *a = *a / (1.0 + (-*a).exp()) * g;
-        }
+        cpu_kernels::silu_gate(Isa::detect(), &mut hidden, &gate);
         let out = self.linear2.apply(rows, &hidden);
         add_masked(mask, &out, trunk);
     }
@@ -502,16 +542,22 @@ mod tests {
 
     /// A 3×2 board in a 4×3 net, so that some positions are off the board.
     fn board() -> (Dims, Mask) {
+        board_in(4, 3)
+    }
+
+    /// The same 3×2 board in a net of another size, with a second board that fills the net.
+    fn board_in(x_len: usize, y_len: usize) -> (Dims, Mask) {
         let d = Dims {
             batch: 2,
-            x_len: 4,
-            y_len: 3,
+            x_len,
+            y_len,
         };
-        let row: Vec<f32> = (0..12)
-            .map(|i| if i % 4 < 3 && i / 4 < 2 { 1.0 } else { 0.0 })
+        let on = |i: usize| i % x_len < 3 && i / x_len < 2;
+        let row: Vec<f32> = (0..d.area())
+            .map(|i| if on(i) { 1.0 } else { 0.0 })
             .collect();
-        let mask = [row.clone(), vec![1.0; 12]].concat();
-        let sum = vec![6.0, 12.0];
+        let mask = [row, vec![1.0; d.area()]].concat();
+        let sum = vec![6.0, d.area() as f32];
         (d, Mask { mask, sum })
     }
 
@@ -563,7 +609,17 @@ mod tests {
     }
 
     fn check_attention(rope: Rope, heads: usize, kv_heads: usize) {
-        let (c, hd, vhd) = (8, 4, 3);
+        check_attention_on(board(), 4, rope, heads, kv_heads);
+    }
+
+    fn check_attention_on(
+        (d, mask): (Dims, Mask),
+        hd: usize,
+        rope: Rope,
+        heads: usize,
+        kv_heads: usize,
+    ) {
+        let (c, vhd) = (8, 3);
         let pairs = hd / 2;
         let rope = match rope {
             Rope::Learnable(_) => Rope::Learnable(values(9, kv_heads * pairs * 2)),
@@ -573,7 +629,7 @@ mod tests {
             name: "a".to_owned(),
             num_heads: i32::try_from(heads).unwrap(),
             num_kv_heads: i32::try_from(kv_heads).unwrap(),
-            q_head_dim: 4,
+            q_head_dim: i32::try_from(hd).unwrap(),
             v_head_dim: 3,
             rope: rope.clone(),
             pre_ln: norm(1, c),
@@ -582,7 +638,6 @@ mod tests {
             v_proj: mat(4, c, kv_heads * vhd),
             out_proj: mat(5, heads * vhd, c),
         };
-        let (d, mask) = board();
         let mut trunk = values(6, d.rows() * c);
         for (row, &m) in trunk.chunks_exact_mut(c).zip(&mask.mask) {
             if m == 0.0 {
@@ -664,6 +719,20 @@ mod tests {
     #[test]
     fn attention_with_learned_rope_matches_the_definition() {
         check_attention(Rope::Learnable(Vec::new()), 2, 2);
+    }
+
+    /// More positions than the queries handled at once, as on a real board.
+    #[test]
+    fn attention_over_many_blocks_of_queries_matches_the_definition() {
+        check_attention_on(board_in(13, 11), 4, Rope::Learnable(Vec::new()), 2, 1);
+    }
+
+    /// The channel left over from the pairs is not turned; a head of one channel has none.
+    #[test]
+    fn attention_with_odd_head_dims_matches_the_definition() {
+        for hd in [5, 1] {
+            check_attention_on(board(), hd, Rope::Learnable(Vec::new()), 2, 2);
+        }
     }
 
     #[test]

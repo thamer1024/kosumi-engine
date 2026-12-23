@@ -1,4 +1,4 @@
-// Plays moves on an empty board with KataGo 1.18.1 and prints the result as JSON.
+// Plays moves on an empty board with KataGo 1.19.0 and prints the result as JSON.
 //
 // Usage: board_probe SIZE [B:LOC|W:LOC ...]   (LOC as in GTP, e.g. D4 or pass)
 // Prints {"size":N,"board":["row", ...],"nextPla":"B"|"W","legal":true|false} where each row

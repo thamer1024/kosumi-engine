@@ -2,3 +2,5 @@
 # compared byte for byte with KataGo's outputs.
 * text=auto eol=lf
 *.gz binary
+# Models: weights and compiled Core ML models, never diffed or converted.
+/models/** binary

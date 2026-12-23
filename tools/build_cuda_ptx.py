@@ -10,7 +10,7 @@ driver does not install.
 For each virtual architecture in ARCHS this writes katago_kernels.compute_XX.ptx, and once
 katago_kernels.names.tsv: each kernel's C++ name (with its template arguments) and the mangled
 name to look it up by in the PTX. KataGo's CUDA 13 build starts at compute capability 7.5; 8.0
-adds the tensor-core flash attention (cudaflashmma.cuh, `__CUDA_ARCH__ >= 800`).
+has faster tensor-core flash attention kernels (cudaflashmma.cuh, `__CUDA_ARCH__ >= 800`).
 
 Needs NVRTC and the CUDA headers (cuda_fp16.h): pass their places, for example from the pip
 packages nvidia-cuda-nvrtc-cu12 and nvidia-cuda-runtime-cu12:
@@ -50,8 +50,14 @@ TEMPLATE_INSTANCES = [
         for t in ("Float", "Half")
         for (q, v) in ((32, 32), (32, 16), (64, 64), (64, 32), (32, 64))
     ],
-    "flashmma::flashAttentionMmaKernel<32>",
-    "flashmma::flashAttentionMmaKernel<64>",
+    *[f"flashmma::flashAttentionMmaKernel<{d}, {f16}>" for d in (32, 64) for f16 in ("true", "false")],
+    # The activations are activations.h's: identity, ReLU, Mish, SiLU and Mish scale 8.
+    *[
+        f"applyCScaleBiasNHWCHalfVec8Kernel<{act}, {mask}>"
+        for act in (0, 1, 2, 3, 12)
+        for mask in ("false", "true")
+    ],
+    *[f"rmsNormWarpNHWCHalfKernel<{c}>" for c in range(128, 1025, 128)],
 ]
 
 KERNEL = re.compile(

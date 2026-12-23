@@ -1,10 +1,11 @@
 //! Game history: superko, passes and game end, the territory-scoring encore, and scoring.
 //!
-//! KataGo 1.18.1 `cpp/game/boardhistory.h` and `boardhistory.cpp`. KataGo's `KoHashTable` is a
+//! KataGo 1.19.0 `cpp/game/boardhistory.h` and `boardhistory.cpp`. KataGo's `KoHashTable` is a
 //! speed-up that gives the same answers as scanning the history, so it is not ported yet.
 
 use super::board::{Board, Color, ColorMap, Loc, MAX_ARR_SIZE, Player, zobrist};
 use super::rules::{self, KoRule, Rules, ScoringRule, TaxRule, WhiteHandicapBonusRule};
+use super::scoring_state::ScoringState;
 use crate::core::hash::{Hash128, basic_lcong, murmur_mix, rrmxmx, split_mix64};
 
 /// How derived computations are done. KataGo `BoardHistoryModes`.
@@ -53,8 +54,9 @@ pub struct BoardHistory {
     pub initial_pla: Player,
     initial_encore_phase: i32,
     initial_turn_number: i64,
+    /// The scoring state before the first move. KataGo `BoardHistory::initialScoringState`.
+    initial_scoring_state: ScoringState,
     assume_multiple_starting_black_moves_are_handicap: bool,
-    white_has_moved: bool,
     override_num_handicap_stones: i32,
     /// The modes.
     pub modes: BoardHistoryModes,
@@ -78,13 +80,10 @@ pub struct BoardHistory {
     pub ko_recap_blocked: [bool; MAX_ARR_SIZE],
     ko_recap_block_hash: Hash128,
     ko_captures_in_encore: Vec<EncoreKoCapture>,
-    second_encore_start_colors: ColorMap,
-    /// Points added to komi for white (territory chilling, button).
-    pub white_bonus_score: f32,
+    /// The scoring state now. KataGo `BoardHistory::scoringState`.
+    pub scoring_state: ScoringState,
     /// Points added to komi for white for handicap stones.
     pub white_handicap_bonus_score: f32,
-    /// Whether the button can still be taken.
-    pub has_button: bool,
     /// Whether the game continues past a phase end that was prevented.
     pub is_past_normal_phase_end: bool,
     /// Whether the game has ended.
@@ -139,6 +138,7 @@ impl BoardHistory {
         encore_phase: i32,
         modes: BoardHistoryModes,
     ) -> Self {
+        let scoring_state = ScoringState::new_game(board, &rules, encore_phase);
         let mut hist = Self {
             rules,
             move_history: Vec::new(),
@@ -149,8 +149,8 @@ impl BoardHistory {
             initial_pla: pla,
             initial_encore_phase: 0,
             initial_turn_number: 0,
+            initial_scoring_state: scoring_state.clone(),
             assume_multiple_starting_black_moves_are_handicap: false,
-            white_has_moved: false,
             override_num_handicap_stones: -1,
             modes,
             recent_boards: vec![board.clone(); NUM_RECENT_BOARDS],
@@ -168,10 +168,8 @@ impl BoardHistory {
             ko_recap_blocked: [false; MAX_ARR_SIZE],
             ko_recap_block_hash: Hash128::ZERO,
             ko_captures_in_encore: Vec::new(),
-            second_encore_start_colors: [Color::Empty; MAX_ARR_SIZE],
-            white_bonus_score: 0.0,
+            scoring_state,
             white_handicap_bonus_score: 0.0,
-            has_button: false,
             is_past_normal_phase_end: false,
             is_game_finished: false,
             winner: None,
@@ -197,7 +195,6 @@ impl BoardHistory {
         self.initial_encore_phase = encore_phase;
         self.initial_turn_number = 0;
         self.assume_multiple_starting_black_moves_are_handicap = false;
-        self.white_has_moved = false;
         self.override_num_handicap_stones = -1;
         self.recent_boards = vec![board.clone(); NUM_RECENT_BOARDS];
         self.current_recent_board_idx = 0;
@@ -215,10 +212,6 @@ impl BoardHistory {
         self.ko_recap_blocked = [false; MAX_ARR_SIZE];
         self.ko_recap_block_hash = Hash128::ZERO;
         self.ko_captures_in_encore.clear();
-        self.white_bonus_score = 0.0;
-        self.white_handicap_bonus_score = 0.0;
-        // As in KataGo, this reads the encore phase from before this clear.
-        self.has_button = self.rules.has_button && self.encore_phase == 0;
         self.is_past_normal_phase_end = false;
         self.is_game_finished = false;
         self.winner = None;
@@ -238,12 +231,6 @@ impl BoardHistory {
                 "the encore exists only under territory scoring"
             );
         }
-        self.second_encore_start_colors = if encore_phase == 2 {
-            *board.colors()
-        } else {
-            [Color::Empty; MAX_ARR_SIZE]
-        };
-
         self.ko_hash_history.push(ko_hash(
             &self.rules,
             board,
@@ -252,17 +239,37 @@ impl BoardHistory {
             self.ko_recap_block_hash,
         ));
 
-        if self.rules.scoring_rule == ScoringRule::Territory {
-            for loc in board.locs() {
-                match board.color(loc) {
-                    Color::Black => self.white_bonus_score += 1.0,
-                    Color::White => self.white_bonus_score -= 1.0,
-                    _ => {}
-                }
-            }
-            let net_white_captures = board.num_white_captures() - board.num_black_captures();
-            self.white_bonus_score -= net_white_captures as f32;
-        }
+        self.scoring_state = ScoringState::new_game(board, &self.rules, encore_phase);
+        self.initial_scoring_state = self.scoring_state.clone();
+        self.white_handicap_bonus_score = self.compute_white_handicap_bonus() as f32;
+    }
+
+    /// Restarts the history at the current position with `pla` to move, for consecutive moves by
+    /// one player. The moves, ko bans, superko history and consecutive passes go, as in
+    /// [`Self::clear`], and so does the simple ko on `board`, which was for the other player. The
+    /// game otherwise continues: the rules, encore phase, turn number, scoring state and
+    /// handicap settings stay. KataGo `BoardHistory::restartWithPlayerToMove`.
+    ///
+    /// # Panics
+    ///
+    /// `pla` is already the player to move.
+    pub fn restart_with_player_to_move(&mut self, board: &mut Board, pla: Player) {
+        assert!(
+            pla != self.presumed_next_move_pla,
+            "a restart is for a move out of turn"
+        );
+        let turn_number = self.current_turn_number();
+        let scoring_state = self.scoring_state.clone();
+        let assume_handicap = self.assume_multiple_starting_black_moves_are_handicap;
+        let override_num_handicap_stones = self.override_num_handicap_stones;
+
+        board.clear_simple_ko_loc();
+        self.clear(board, pla, self.rules, self.encore_phase);
+        self.set_initial_turn_number(turn_number);
+        self.initial_scoring_state = scoring_state.clone();
+        self.scoring_state = scoring_state;
+        self.assume_multiple_starting_black_moves_are_handicap = assume_handicap;
+        self.override_num_handicap_stones = override_num_handicap_stones;
         self.white_handicap_bonus_score = self.compute_white_handicap_bonus() as f32;
     }
 
@@ -272,10 +279,10 @@ impl BoardHistory {
         self.num_approx_valid_turns_this_phase
     }
 
-    /// The board colors when the second encore started. KataGo
-    /// `BoardHistory::secondEncoreStartColors`.
-    pub fn second_encore_start_colors(&self) -> &ColorMap {
-        &self.second_encore_start_colors
+    /// The latest turns of the game that broke no rule. KataGo
+    /// `BoardHistory::numConsecValidTurnsThisGame`.
+    pub fn num_consec_valid_turns_this_game(&self) -> i32 {
+        self.num_consec_valid_turns_this_game
     }
 
     /// KataGo `BoardHistory::setInitialTurnNumber`.
@@ -303,7 +310,13 @@ impl BoardHistory {
 
     /// Black's handicap stones on a board alone. KataGo `BoardHistory::numHandicapStonesOnBoard`.
     pub fn num_handicap_stones_on_board(board: &Board) -> i32 {
-        num_handicap_stones_on_board_helper(board, 0)
+        if board.num_pla_stones_on_board(Player::White) != 0 {
+            return 0;
+        }
+        match board.num_pla_stones_on_board(Player::Black) as i32 {
+            0 | 1 => 0,
+            n => n,
+        }
     }
 
     /// KataGo `BoardHistory::computeNumHandicapStones`.
@@ -311,26 +324,8 @@ impl BoardHistory {
         if self.override_num_handicap_stones >= 0 {
             return self.override_num_handicap_stones;
         }
-        let mut black_non_pass_turns_to_start = 0;
-        if self.assume_multiple_starting_black_moves_are_handicap {
-            let mh = &self.move_history;
-            for i in 0..mh.len() {
-                if mh[i].pla != Player::Black {
-                    if i + 1 < mh.len() && mh[i + 1].pla != Player::Black {
-                        black_non_pass_turns_to_start = 0;
-                        break;
-                    }
-                    if mh[i].loc == Loc::PASS {
-                        continue;
-                    }
-                    break;
-                }
-                if mh[i].loc != Loc::PASS && mh[i].loc != Loc::NULL {
-                    black_non_pass_turns_to_start += 1;
-                }
-            }
-        }
-        num_handicap_stones_on_board_helper(&self.initial_board, black_non_pass_turns_to_start)
+        self.scoring_state
+            .num_handicap_stones(self.assume_multiple_starting_black_moves_are_handicap)
     }
 
     /// KataGo `BoardHistory::computeWhiteHandicapBonus`.
@@ -391,7 +386,7 @@ impl BoardHistory {
 
     /// Komi from `pla`'s point of view, with bonuses. KataGo `BoardHistory::currentSelfKomi`.
     pub fn current_self_komi(&self, pla: Player, draw_equivalent_wins_for_white: f64) -> f32 {
-        let white_komi_adjusted = self.white_bonus_score
+        let white_komi_adjusted = self.scoring_state.white_bonus_score
             + self.white_handicap_bonus_score
             + self.rules.komi
             + self.white_komi_adjustment_for_draws(draw_equivalent_wins_for_white);
@@ -455,14 +450,14 @@ impl BoardHistory {
                     let c = board.color(loc);
                     if c == Color::White
                         && (self.encore_phase < 2
-                            || self.second_encore_start_colors[i] == Color::White)
+                            || self.scoring_state.second_encore_start_colors[i] == Color::White)
                     {
                         score += 1;
                         area[i] = Color::White;
                     }
                     if c == Color::Black
                         && (self.encore_phase < 2
-                            || self.second_encore_start_colors[i] == Color::Black)
+                            || self.scoring_state.second_encore_start_colors[i] == Color::Black)
                     {
                         score -= 1;
                         area[i] = Color::Black;
@@ -497,9 +492,10 @@ impl BoardHistory {
     }
 
     fn take_button_at_end(&mut self) {
-        if self.has_button {
-            self.has_button = false;
-            self.white_bonus_score += if self.presumed_next_move_pla == Player::White {
+        if self.scoring_state.has_button {
+            self.scoring_state.has_button = false;
+            self.scoring_state.white_bonus_score += if self.presumed_next_move_pla == Player::White
+            {
                 0.5
             } else {
                 -0.5
@@ -511,7 +507,7 @@ impl BoardHistory {
         // Summed in f32 from left to right, as in KataGo.
         self.set_final_score_and_winner(
             board_score as f32
-                + self.white_bonus_score
+                + self.scoring_state.white_bonus_score
                 + self.white_handicap_bonus_score
                 + self.rules.komi,
         );
@@ -709,10 +705,12 @@ impl BoardHistory {
             self.modes,
         );
         hist.set_initial_turn_number(self.initial_turn_number);
-        hist.set_assume_multiple_starting_black_moves_are_handicap(
-            self.assume_multiple_starting_black_moves_are_handicap,
-        );
-        hist.set_override_num_handicap_stones(self.override_num_handicap_stones);
+        hist.initial_scoring_state = self.initial_scoring_state.clone();
+        hist.scoring_state = self.initial_scoring_state.clone();
+        hist.assume_multiple_starting_black_moves_are_handicap =
+            self.assume_multiple_starting_black_moves_are_handicap;
+        hist.override_num_handicap_stones = self.override_num_handicap_stones;
+        hist.white_handicap_bonus_score = hist.compute_white_handicap_bonus() as f32;
         hist
     }
 
@@ -769,9 +767,10 @@ impl BoardHistory {
         let mut is_spightlike_ending_pass = false;
         if move_loc != Loc::PASS {
             self.consecutive_ending_passes = 0;
-        } else if self.has_button {
-            self.has_button = false;
-            self.white_bonus_score += if move_pla == Player::White { 0.5 } else { -0.5 };
+        } else if self.scoring_state.has_button {
+            self.scoring_state.has_button = false;
+            self.scoring_state.white_bonus_score +=
+                if move_pla == Player::White { 0.5 } else { -0.5 };
             self.consecutive_ending_passes = 0;
             self.hashes_before_black_pass.clear();
             self.hashes_before_white_pass.clear();
@@ -868,17 +867,13 @@ impl BoardHistory {
             && move_loc != Loc::PASS
             && !was_pass_for_ko
         {
-            self.white_bonus_score += if move_pla == Player::Black { 1.0 } else { -1.0 };
+            self.scoring_state.white_bonus_score +=
+                if move_pla == Player::Black { 1.0 } else { -1.0 };
         }
 
-        if move_pla == Player::White && move_loc != Loc::PASS {
-            self.white_has_moved = true;
-        }
-        if self.assume_multiple_starting_black_moves_are_handicap
-            && !self.white_has_moved
-            && move_pla == Player::Black
-            && self.rules.white_handicap_bonus_rule != WhiteHandicapBonusRule::Zero
-        {
+        if !self.scoring_state.handicap_count_is_final() {
+            self.scoring_state
+                .update_handicap_count_after_move(move_loc, move_pla);
             self.white_handicap_bonus_score = self.compute_white_handicap_bonus() as f32;
         }
 
@@ -930,7 +925,7 @@ impl BoardHistory {
             self.num_turns_this_phase = 0;
             self.num_approx_valid_turns_this_phase = 0;
             if self.encore_phase == 2 {
-                self.second_encore_start_colors = *board.colors();
+                self.scoring_state.second_encore_start_colors = *board.colors();
             }
             self.super_ko_banned = [false; MAX_ARR_SIZE];
             self.consecutive_ending_passes = 0;
@@ -1020,7 +1015,7 @@ impl BoardHistory {
             }
             if hist.encore_phase == 2 {
                 for loc in board.locs() {
-                    let c = hist.second_encore_start_colors[loc.i()];
+                    let c = hist.scoring_state.second_encore_start_colors[loc.i()];
                     if c != Color::Empty {
                         hash ^= z.second_encore_start[loc.i()][c.index()];
                     }
@@ -1041,7 +1036,7 @@ impl BoardHistory {
         if r.multi_stone_suicide_legal {
             hash ^= rules::ZOBRIST_MULTI_STONE_SUICIDE_HASH;
         }
-        if hist.has_button {
+        if hist.scoring_state.has_button {
             hash ^= rules::ZOBRIST_BUTTON_HASH;
         }
         if r.friendly_pass_ok {
@@ -1060,16 +1055,84 @@ impl BoardHistory {
     }
 }
 
-/// KataGo `numHandicapStonesOnBoardHelper`.
-fn num_handicap_stones_on_board_helper(board: &Board, black_non_pass_turns_to_start: i32) -> i32 {
-    if board.num_pla_stones_on_board(Player::White) != 0 {
-        return 0;
+/// The restarts of KataGo 1.19.0 `cpp/tests/testrules.cpp`.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const B: Player = Player::Black;
+    const W: Player = Player::White;
+
+    fn new_game(size: usize, rules: &str, encore_phase: i32) -> (Board, BoardHistory) {
+        let board = Board::new(size, size).unwrap();
+        let rules = Rules::parse(rules).unwrap();
+        let hist = BoardHistory::new(&board, B, rules, encore_phase, BoardHistoryModes::default());
+        (board, hist)
     }
-    let black_turn_advantage =
-        board.num_pla_stones_on_board(Player::Black) as i32 + black_non_pass_turns_to_start;
-    if black_turn_advantage <= 1 {
-        0
-    } else {
-        black_turn_advantage
+
+    /// Plays a move, restarting the history first if it is out of turn, as engines do.
+    fn play(board: &mut Board, hist: &mut BoardHistory, x: usize, y: usize, pla: Player) {
+        if pla != hist.presumed_next_move_pla {
+            hist.restart_with_player_to_move(board, pla);
+        }
+        let loc = Loc::new(x, y, board.x_size());
+        hist.make_board_move_assume_legal(board, loc, pla, false);
+    }
+
+    #[test]
+    fn restarts_keep_the_handicap_count_and_the_turn_number() {
+        let (mut board, mut hist) = new_game(19, "chinese", 0);
+        hist.set_assume_multiple_starting_black_moves_are_handicap(true);
+        for (x, y, pla) in [(3, 3, B), (15, 15, B), (3, 15, B), (15, 3, B), (16, 13, W)] {
+            play(&mut board, &mut hist, x, y, pla);
+        }
+        assert_eq!(hist.compute_num_handicap_stones(), 4);
+        assert_eq!(hist.white_handicap_bonus_score, 4.0);
+        for (x, y, pla) in [(9, 9, B), (2, 16, W), (16, 16, W), (9, 10, W)] {
+            play(&mut board, &mut hist, x, y, pla);
+            assert_eq!(hist.compute_num_handicap_stones(), 4);
+            assert_eq!(hist.white_handicap_bonus_score, 4.0);
+        }
+        assert_eq!(hist.current_turn_number(), 9);
+    }
+
+    #[test]
+    fn two_first_moves_by_white_are_a_set_up_position() {
+        let (mut board, mut hist) = new_game(19, "chinese", 0);
+        hist.set_assume_multiple_starting_black_moves_are_handicap(true);
+        for (x, y, pla) in [(3, 3, B), (15, 15, B), (3, 15, B), (16, 13, W), (16, 3, W)] {
+            play(&mut board, &mut hist, x, y, pla);
+        }
+        assert_eq!(hist.compute_num_handicap_stones(), 0);
+        assert_eq!(hist.white_handicap_bonus_score, 0.0);
+    }
+
+    #[test]
+    fn a_restart_keeps_the_encore_phase() {
+        let (mut board, mut hist) = new_game(9, "japanese", 1);
+        play(&mut board, &mut hist, 4, 4, B);
+        play(&mut board, &mut hist, 2, 2, B);
+        assert_eq!(hist.encore_phase, 1);
+        assert_eq!(hist.copy_to_initial().encore_phase, 1);
+        assert_eq!(hist.current_turn_number(), 2);
+        assert_eq!(hist.move_history.len(), 1);
+    }
+
+    #[test]
+    fn a_restart_keeps_the_taken_button() {
+        let (mut board, mut hist) = new_game(9, "aga-button", 0);
+        assert!(hist.scoring_state.has_button);
+        hist.make_board_move_assume_legal(&mut board, Loc::PASS, B, false);
+        hist.restart_with_player_to_move(&mut board, B);
+        assert!(!hist.scoring_state.has_button);
+        assert_eq!(hist.scoring_state.white_bonus_score, -0.5);
+        assert_eq!(hist.copy_to_initial().scoring_state, hist.scoring_state);
+    }
+
+    #[test]
+    #[should_panic(expected = "a restart is for a move out of turn")]
+    fn a_restart_needs_the_other_player() {
+        let (mut board, mut hist) = new_game(9, "chinese", 0);
+        hist.restart_with_player_to_move(&mut board, B);
     }
 }

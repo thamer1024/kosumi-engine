@@ -1,4 +1,4 @@
-//! The OpenCL kernel sources, KataGo 1.18.1 `cpp/neuralnet/openclkernels.cpp`. Each file in
+//! The OpenCL kernel sources, KataGo 1.19.0 `cpp/neuralnet/openclkernels.cpp`. Each file in
 //! `kernels/` is the string KataGo builds at run time, written by
 //! `tools/extract_opencl_kernels.py` from KataGo's sources: KataGo's own kernels (MIT), and the
 //! matrix multiplies of CLBlast (`cpp/external/clblast`, Apache 2.0, as modified by KataGo) and

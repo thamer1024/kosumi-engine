@@ -1,14 +1,17 @@
-# Builds small C++ programs that call KataGo 1.18.1 functions directly and print JSON.
-# Sources under reference/ are only read; all output goes to build/cpp-probe/.
+# Builds small C++ programs that call KataGo 1.19.0 functions directly and print JSON.
+# Sources under reference/ are only read; all output goes to
+# build/cpp-probe-VERSION/, so that objects of two KataGo versions never mix.
 #
 #   make -C tools/cpp-probe            # build every probe
-#   build/cpp-probe/board_probe 9 B:E5 W:C3   # run one
+#   build/cpp-probe-1.19.0/board_probe 9 B:E5 W:C3   # run one
 #
 # Only the KataGo sources that compile without Eigen and a neural-net backend are used.
 
 ROOT := $(abspath ../..)
 KATAGO := $(ROOT)/reference/katago-src/cpp
-OUT := $(ROOT)/build/cpp-probe
+# The version checked out in reference/katago-src.
+KATAGO_VERSION := 1.19.0
+OUT := $(ROOT)/build/cpp-probe-$(KATAGO_VERSION)
 CXX ?= g++
 CXXFLAGS := -std=c++17 -O2 -g -pthread -I$(KATAGO) -I$(KATAGO)/external/filesystem-1.5.8/include -DNO_GIT_REVISION -DBYTE_ORDER=1234 -DLITTLE_ENDIAN=1234 -DBIG_ENDIAN=4321 -w
 LDLIBS := -pthread -lz

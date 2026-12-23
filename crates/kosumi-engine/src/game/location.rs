@@ -1,4 +1,4 @@
-//! Writing and reading board locations as GTP text. KataGo 1.18.1 `cpp/game/board.cpp`
+//! Writing and reading board locations as GTP text. KataGo 1.19.0 `cpp/game/board.cpp`
 //! `Location::toString`, `Location::tryOfString`.
 
 use super::board::Loc;
@@ -66,10 +66,7 @@ pub fn parse(s: &str, x_size: usize, y_size: usize) -> Option<Loc> {
         };
         let x = parse_int(px)?;
         let y = parse_int(py)?;
-        // As in KataGo, `(x,y)` is not range-checked.
-        return u16::try_from((x + 1) + (y + 1) * (x_size as i32 + 1))
-            .ok()
-            .map(Loc);
+        return in_range(x, y).then(|| Loc::new(x as usize, y as usize, x_size));
     }
     let bytes = s.as_bytes();
     let mut x = parse_letter(bytes[0])?;
@@ -105,5 +102,24 @@ mod tests {
         assert_eq!(parse("A10", 9, 9), None);
         assert_eq!(parse("(2,3)", 9, 9), Some(Loc::new(2, 3, 9)));
         assert_eq!(to_string(Loc::NULL, 9, 9), "null");
+    }
+
+    /// KataGo 1.19.0 `cpp/tests/testboardbasic.cpp`.
+    #[test]
+    fn x_y_coordinates_must_be_on_the_board() {
+        assert_eq!(parse("(0,0)", 19, 19), Some(Loc::new(0, 0, 19)));
+        assert_eq!(parse("(18,18)", 19, 19), Some(Loc::new(18, 18, 19)));
+        assert_eq!(parse("(12,4)", 13, 9), Some(Loc::new(12, 4, 13)));
+        for (s, x, y) in [
+            ("(19,0)", 19, 19),
+            ("(0,19)", 19, 19),
+            ("(-1,0)", 19, 19),
+            ("(0,-1)", 19, 19),
+            ("(13,0)", 13, 9),
+            ("(0,9)", 13, 9),
+            ("(5000,5000)", 19, 19),
+        ] {
+            assert_eq!(parse(s, x, y), None, "{s}");
+        }
     }
 }

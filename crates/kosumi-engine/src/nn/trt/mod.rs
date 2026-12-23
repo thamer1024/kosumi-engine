@@ -1,4 +1,4 @@
-//! The TensorRT backend, as KataGo 1.18.1's (`cpp/neuralnet/trtbackend.cpp`) on its default
+//! The TensorRT backend, as KataGo 1.19.0's (`cpp/neuralnet/trtbackend.cpp`) on its default
 //! path: the model is written as an ONNX graph (`nn::onnx`), TensorRT's ONNX parser builds the
 //! network from it, and the engine runs it. TensorRT's API is C++ only, so `shim.cpp` wraps the
 //! part this needs in a few C functions (DIFFERENCES.md).
@@ -9,20 +9,34 @@
 //! timing cache there that makes later builds quicker (DIFFERENCES.md).
 
 use std::ffi::{CStr, CString, c_char, c_int};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
-use std::sync::{Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::Instant;
 
 use sha2::Digest;
 
-use super::backend::{Backend, BackendError, BatchPolicy, NetInput, NetOutput};
+use super::backend::{
+    BackendError, BatchPolicy, ComputeContext, ComputeHandle, ContextParams, HandleParams,
+    LoadedModel, ModelHeader, NetInput, NetOutput,
+};
 use super::desc::{ModelDesc, ModelError};
 use super::onnx::{OnnxModel, OnnxParams};
 use super::profile::{self, Steps};
+use super::tensor_limits::{
+    MAX_ELEMENTS_INT32_INDEXED, Projections, check_max_batch_size_fits, max_channels_per_position,
+};
 
 /// KataGo `ModelParser::tuneSalt`, which keys the timing caches.
 const TUNE_SALT: i32 = 9;
+/// Not in KataGo: ends the parameters saved with a plan of an fp16 engine, whose mask nodes are
+/// fixed to fp16 (`OnnxModel::mask_node_names`), and the name of its timing cache, so that a
+/// plan saved before they were, which may be the slow one, is built again, and without the
+/// timings that led to it. Changing it rebuilds every saved fp16 plan once, and times every
+/// tactic of an fp16 engine again once. It was `_maskfp16` while only the plans had it: a
+/// plan with that mark may have been built with the timings from before, so the mark changed
+/// when the timing cache took it.
+const MASK_FP16_MARK: &str = "_maskfp16v2";
 /// Room for the shim's error messages.
 const ERR_LEN: usize = 4096;
 
@@ -64,11 +78,14 @@ unsafe extern "C" {
         onnx_len: usize,
         fp32_names: *const *const c_char,
         num_fp32_names: usize,
+        fp16_names: *const *const c_char,
+        num_fp16_names: usize,
         params: *const Params,
         timing_cache_file: *const c_char,
         plan_cache_file: *const c_char,
         model_sha256: *const c_char,
         plan_params: *const c_char,
+        dump_debug_base_path: *const c_char,
         err: *mut c_char,
         err_len: usize,
     ) -> *mut KrsTrt;
@@ -113,6 +130,11 @@ pub struct TrtSettings {
     /// even with the timing cache (DIFFERENCES.md). `KOSUMI_TRT_NO_PLAN_CACHE=1` turns it
     /// off.
     pub plan_cache: bool,
+    /// `trtDumpDebugPlanToDir`: where each engine built writes its graph (`.onnx`), its plan
+    /// (`.plan`) and its layers (`.engine.json`), for looking into an engine. As KataGo
+    /// without `CACHE_TENSORRT_PLAN`, the engine is then built each time, with detailed
+    /// profiling, and no plan is read or saved.
+    pub dump_debug_plan_to_dir: Option<PathBuf>,
 }
 
 impl TrtSettings {
@@ -126,6 +148,22 @@ impl TrtSettings {
             ..Self::default()
         }
     }
+}
+
+/// The path the debug dump of an engine starts with, the extensions aside: told apart by the
+/// board, the precision and exact or max, so that the engines of one process do not collide.
+/// KataGo 1.19.0 `cpp/neuralnet/trtbackend.cpp` `ComputeHandle::ComputeHandle`,
+/// `dumpDebugBasePath`.
+fn debug_plan_base(
+    dir: &Path,
+    nn_x_len: usize,
+    nn_y_len: usize,
+    use_fp16: bool,
+    require_exact_nn_len: bool,
+) -> PathBuf {
+    let fp = if use_fp16 { "fp16" } else { "fp32" };
+    let len = if require_exact_nn_len { "exact" } else { "max" };
+    dir.join(format!("plan_{nn_x_len}x{nn_y_len}_{fp}_{len}"))
 }
 
 fn message(err: &[c_char]) -> String {
@@ -150,10 +188,6 @@ struct Engine {
     steps: Option<Steps>,
 }
 
-// SAFETY: an engine is taken from `TensorRt::engines` by one thread at a time; the shim sets the
-// device on each call, so any thread may run it.
-unsafe impl Send for Engine {}
-
 impl Drop for Engine {
     fn drop(&mut self) {
         // SAFETY: the pointer came from `krs_trt_create` and is freed once.
@@ -161,8 +195,49 @@ impl Drop for Engine {
     }
 }
 
-/// A model on TensorRT. KataGo's `LoadedModel`, `ComputeContext` and `ComputeHandle`.
-pub(crate) struct TensorRt {
+/// A model to run on TensorRT. KataGo `LoadedModel`.
+pub(crate) struct TrtModel {
+    desc: ModelDesc,
+    /// Scale 8 was applied to `desc`.
+    scale8: bool,
+    settings: TrtSettings,
+}
+
+impl TrtModel {
+    /// `desc` with scale 8 applied to it where that keeps the net the same
+    /// (`ModelDesc::applyScale8ToReduceActivations`), as KataGo's `LoadedModel` does.
+    ///
+    /// # Errors
+    ///
+    /// Scale 8 cannot be applied to the model.
+    pub(crate) fn new(mut desc: ModelDesc, settings: TrtSettings) -> Result<Self, ModelError> {
+        let scale8 = desc.apply_scale8_to_reduce_activations()?;
+        Ok(Self {
+            desc,
+            scale8,
+            settings,
+        })
+    }
+}
+
+impl LoadedModel for TrtModel {
+    fn desc(&self) -> &ModelDesc {
+        &self.desc
+    }
+
+    fn create_context(
+        &self,
+        params: &ContextParams,
+    ) -> Result<Arc<dyn ComputeContext>, ModelError> {
+        Ok(Arc::new(TensorRt::new(self, params)?))
+    }
+}
+
+/// The GPU and the model's graph, which each server thread builds its engine from. KataGo's
+/// `ComputeContext`. KataGo writes the graph for each handle; every handle of an evaluator has
+/// the same.
+struct TensorRt {
+    header: ModelHeader,
     onnx: OnnxModel,
     device_name: String,
     lib_version: i32,
@@ -174,23 +249,51 @@ pub(crate) struct TensorRt {
     num_input_meta_channels: usize,
     num_policy_channels: usize,
     num_score_value_channels: usize,
+    /// Of the widest activation tensor.
+    max_channels: i32,
     tune_ident: String,
-    model_name: String,
     sha256: String,
     settings: TrtSettings,
-    /// One engine for each server thread that runs at once, as KataGo's handle for each.
-    engines: Mutex<Vec<Engine>>,
-    /// The batch size the engines are built for (`nnMaxBatchSize`).
-    max_batch_size: Mutex<usize>,
 }
 
 /// The first `n` bytes of a SHA-256, in hex.
 fn hash_ident(s: &str, n: usize) -> String {
-    sha2::Sha256::digest(s.as_bytes())
+    hash_bytes(s.as_bytes(), n)
+}
+
+/// [`hash_ident`] of bytes.
+fn hash_bytes(bytes: &[u8], n: usize) -> String {
+    sha2::Sha256::digest(bytes)
         .iter()
         .take(n)
         .map(|b| format!("{b:02x}"))
         .collect()
+}
+
+/// Node names as C strings for the shim. A name with a NUL, which the graph never writes, is
+/// left out.
+fn c_names<'a>(names: impl Iterator<Item = &'a String>) -> Vec<CString> {
+    names
+        .filter_map(|n| CString::new(n.as_str()).ok())
+        .collect()
+}
+
+/// Refuses a `max_batch_size` for which the widest activation tensor, of `channels` for each of
+/// the board's `positions`, has too many elements for TensorRT's kernels, which index many tensors
+/// with 32-bit ints. KataGo 1.19.0 `trtbackend.cpp` `NeuralNet::createComputeHandle`.
+fn check_batch_size(
+    max_batch_size: usize,
+    channels: i32,
+    positions: usize,
+) -> Result<(), BackendError> {
+    let positions = i64::try_from(positions).unwrap_or(i64::MAX);
+    check_max_batch_size_fits(
+        "TensorRT",
+        &format!("its widest activation tensor, with {channels} values per board position,"),
+        max_batch_size,
+        positions.saturating_mul(i64::from(channels)),
+        MAX_ELEMENTS_INT32_INDEXED,
+    )
 }
 
 /// KataGo `HomeData::getHomeDataDir` on Unix, and the directory of the program on Windows.
@@ -211,21 +314,19 @@ fn home_data_dir(settings: &TrtSettings) -> PathBuf {
 }
 
 impl TensorRt {
-    /// Writes `desc`, to which scale 8 has been applied when `scale8` is true, as an ONNX graph
-    /// for a net of `nn_x_len × nn_y_len`, and opens GPU 0. The engine is built by
-    /// [`Backend::prepare`], or on the first batch.
+    /// Writes `model` as an ONNX graph for a net of the size in `params`, and opens GPU 0.
     ///
     /// # Errors
     ///
     /// The graph cannot be written, TensorRT or the GPU is not there, or fp16 is asked of a GPU
     /// that lacks it.
-    pub(crate) fn new(
-        desc: &ModelDesc,
-        scale8: bool,
-        nn_x_len: usize,
-        nn_y_len: usize,
-        settings: TrtSettings,
-    ) -> Result<Self, ModelError> {
+    fn new(model: &TrtModel, params: &ContextParams) -> Result<Self, ModelError> {
+        let TrtModel {
+            desc,
+            scale8,
+            settings,
+        } = model;
+        let (nn_x_len, nn_y_len) = (params.nn_x_len, params.nn_y_len);
         let mut probe = Probe {
             lib_version: 0,
             header_version: 0,
@@ -262,9 +363,9 @@ impl TensorRt {
             y_len: to_i32(nn_y_len)?,
             require_exact_nn_len: settings.require_exact_nn_len,
             transformer_nhwc,
-            scale8,
+            scale8: *scale8,
         };
-        let onnx = super::onnx::build(desc, &desc.sha256, &params, scale8)?;
+        let onnx = super::onnx::build(desc, &desc.sha256, &params, *scale8)?;
         let tune_desc = format!(
             "\"onnxsalt\"({TUNE_SALT})\"nhwc\"({})\"model\"({},{},{},{},{})",
             i32::from(transformer_nhwc),
@@ -280,6 +381,7 @@ impl TensorRt {
             .to_string_lossy()
             .into_owned();
         Ok(Self {
+            header: desc.into(),
             onnx,
             device_name,
             lib_version: probe.lib_version,
@@ -291,15 +393,13 @@ impl TensorRt {
             num_input_meta_channels: count(desc.num_input_meta_channels),
             num_policy_channels: count(desc.num_policy_channels),
             num_score_value_channels: count(desc.num_score_value_channels),
+            max_channels: max_channels_per_position(desc, Projections::Separate),
             tune_ident: hash_ident(&tune_desc, 6),
-            model_name: desc.name.clone(),
             sha256: desc.sha256.clone(),
             settings: TrtSettings {
                 transformer_nhwc,
-                ..settings
+                ..settings.clone()
             },
-            engines: Mutex::new(Vec::new()),
-            max_batch_size: Mutex::new(1),
         })
     }
 
@@ -315,8 +415,30 @@ impl TensorRt {
         Ok(dir)
     }
 
+    /// The path the debug dump starts with, its directory made if missing; `None` without
+    /// `trtDumpDebugPlanToDir`.
+    fn debug_plan_base(&self) -> Result<Option<PathBuf>, BackendError> {
+        let Some(dir) = &self.settings.dump_debug_plan_to_dir else {
+            return Ok(None);
+        };
+        std::fs::create_dir_all(dir).map_err(|e| {
+            BackendError(format!(
+                "TensorRT backend: could not make {}: {e}",
+                dir.display()
+            ))
+        })?;
+        Ok(Some(debug_plan_base(
+            dir,
+            self.nn_x_len,
+            self.nn_y_len,
+            self.use_fp16,
+            self.settings.require_exact_nn_len,
+        )))
+    }
+
     /// KataGo's plan cache file with `CACHE_TENSORRT_PLAN`, and the parameters saved after the
-    /// plan and the model's hash, which must match for it to be used.
+    /// plan and the model's hash, which must match for it to be used. Not in KataGo: they end with
+    /// a hash of the graph, so that a plan is not used once a version writes the graph differently.
     fn plan_cache_file(&self, max_batch_size: usize) -> Result<(PathBuf, String), BackendError> {
         let build_mode = if self.settings.transformer_nhwc {
             "onnxnh"
@@ -339,16 +461,21 @@ impl TensorRt {
         let (y, x) = (self.nn_y_len, self.nn_x_len);
         let file = format!(
             "trt-{}_gpu-{device}_net-{}_s{TUNE_SALT}_{build_mode}_{len}{y}x{x}_b{max_batch_size}_fp{fp}{tf32}",
-            self.lib_version, self.model_name
+            self.lib_version, self.header.name
         );
+        let mask = mask_mark(self.use_fp16);
         let params = format!(
-            "_{}_{device}_s{TUNE_SALT}_{build_mode}_{len}_{y}_{x}_{max_batch_size}_{fp}{tf32}",
-            self.lib_version
+            "_{}_{device}_s{TUNE_SALT}_{build_mode}_{len}_{y}_{x}_{max_batch_size}_{fp}{tf32}_{}{mask}",
+            self.lib_version,
+            hash_bytes(&self.onnx.bytes, 8)
         );
         Ok((self.cache_dir()?.join(file), params))
     }
 
-    /// KataGo's timing cache file, without `CACHE_TENSORRT_PLAN`.
+    /// KataGo's timing cache file, without `CACHE_TENSORRT_PLAN`. Not in KataGo: the name of an
+    /// fp16 engine's ends with `MASK_FP16_MARK`. A cache written before the mask nodes were fixed
+    /// to fp16 keeps the timings of the slow pick, and an engine built with it stays about 20%
+    /// slower (b10c128) though the nodes are fixed (DIFFERENCES.md).
     fn timing_cache_file(&self, max_batch_size: usize) -> Result<PathBuf, BackendError> {
         let dir = self.cache_dir()?;
         Ok(dir.join(
@@ -370,20 +497,27 @@ impl TensorRt {
                 "_notf32"
             } else {
                 ""
-            },
+            } + mask_mark(self.use_fp16),
         ))
     }
 
     /// Builds the engine for batches of up to `max_batch_size`. KataGo
     /// `ComputeHandle::ComputeHandle`.
     fn build(&self, max_batch_size: usize) -> Result<Engine, BackendError> {
+        check_batch_size(
+            max_batch_size,
+            self.max_channels,
+            self.nn_x_len * self.nn_y_len,
+        )?;
         let c_path = |p: PathBuf| {
             CString::new(p.to_string_lossy().into_owned())
                 .map_err(|_| BackendError("TensorRT backend: bad cache path".to_owned()))
         };
         let cache = c_path(self.timing_cache_file(max_batch_size)?)?;
-        // KataGo needs the model's 64-digit hash to check a saved plan.
-        let plan = if self.settings.plan_cache && self.sha256.len() == 64 {
+        let dump = self.debug_plan_base()?.map(c_path).transpose()?;
+        // KataGo needs the model's 64-digit hash to check a saved plan. A dumped engine is built
+        // each time: its plan carries the detailed profiling the dump needs.
+        let plan = if dump.is_none() && self.settings.plan_cache && self.sha256.len() == 64 {
             let (file, params) = self.plan_cache_file(max_batch_size)?;
             let text = |s: &str| {
                 CString::new(s).map_err(|_| BackendError("TensorRT backend: bad plan key".into()))
@@ -399,14 +533,16 @@ impl TensorRt {
                 _ => p.2.as_ptr(),
             })
         };
-        let names: Vec<CString> = self
-            .onnx
-            .trunk_tip_and_head_node_names
-            .iter()
-            .chain(&self.onnx.rms_norm_node_names)
-            .filter_map(|n| CString::new(n.as_str()).ok())
-            .collect();
+        let onnx = &self.onnx;
+        let names = c_names(
+            onnx.trunk_tip_and_head_node_names
+                .iter()
+                .chain(&onnx.rms_norm_node_names),
+        );
         let name_ptrs: Vec<*const c_char> = names.iter().map(|n| n.as_ptr()).collect();
+        // Not in KataGo: the mask nodes an fp16 engine runs in fp16 (the shim, DIFFERENCES.md).
+        let mask_names = c_names(onnx.mask_node_names.iter());
+        let mask_name_ptrs: Vec<*const c_char> = mask_names.iter().map(|n| n.as_ptr()).collect();
         let to_c = |v: usize| {
             c_int::try_from(v).map_err(|_| BackendError("TensorRT backend: too large".into()))
         };
@@ -429,11 +565,14 @@ impl TensorRt {
                 self.onnx.bytes.len(),
                 name_ptrs.as_ptr(),
                 name_ptrs.len(),
+                mask_name_ptrs.as_ptr(),
+                mask_name_ptrs.len(),
                 &raw const params,
                 cache.as_ptr(),
                 plan_ptr(0),
                 plan_ptr(1),
                 plan_ptr(2),
+                dump.as_ref().map_or(std::ptr::null(), |d| d.as_ptr()),
                 err.as_mut_ptr(),
                 ERR_LEN,
             )
@@ -583,7 +722,7 @@ impl TensorRt {
     }
 }
 
-impl Backend for TensorRt {
+impl ComputeContext for TensorRt {
     fn name(&self) -> &'static str {
         "tensorrt"
     }
@@ -596,62 +735,102 @@ impl Backend for TensorRt {
         BatchPolicy::Dynamic
     }
 
-    fn prepare(&self, max_batch_size: usize) -> Result<(), BackendError> {
-        *self
-            .max_batch_size
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = max_batch_size;
-        // Built now, as KataGo builds each server thread's handle when the thread starts.
-        let mut engines = self.engines.lock().unwrap_or_else(PoisonError::into_inner);
-        engines.retain(|e| e.max_batch_size == max_batch_size);
-        if engines.is_empty() {
-            engines.push(self.build(max_batch_size)?);
-        }
-        Ok(())
+    fn model_header(&self) -> &ModelHeader {
+        &self.header
     }
 
-    fn apply(&self, input: &NetInput<'_>) -> Result<NetOutput, BackendError> {
-        if input.x_len != self.nn_x_len || input.y_len != self.nn_y_len {
-            return Err(BackendError(format!(
-                "TensorRT backend: the engine is built for {}x{}, not {}x{}",
-                self.nn_x_len, self.nn_y_len, input.x_len, input.y_len
-            )));
-        }
-        let mut engine = self.take_engine(input.batch)?;
-        let out = self.run(&mut engine, input);
-        // An engine whose run failed is dropped rather than reused.
-        if out.is_ok() {
-            self.engines
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push(engine);
-        }
-        out
+    fn create_handle(
+        self: Arc<Self>,
+        params: &HandleParams,
+    ) -> Result<Box<dyn ComputeHandle>, BackendError> {
+        Ok(Box::new(TrtHandle {
+            engine: self.build(params.max_batch_size)?,
+            context: self,
+        }))
     }
 }
 
-impl TensorRt {
-    /// An engine for batches of `batch`: a free one, or one built for this thread.
-    fn take_engine(&self, batch: usize) -> Result<Engine, BackendError> {
-        let wanted = (*self
-            .max_batch_size
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner))
-        .max(batch);
-        let mut engines = self.engines.lock().unwrap_or_else(PoisonError::into_inner);
-        while let Some(e) = engines.pop() {
-            if e.max_batch_size >= batch {
-                return Ok(e);
-            }
-        }
-        drop(engines);
-        self.build(wanted)
+/// One server thread's engine. KataGo `ComputeHandle`.
+struct TrtHandle {
+    engine: Engine,
+    context: Arc<TensorRt>,
+}
+
+impl ComputeHandle for TrtHandle {
+    fn is_using_fp16(&self) -> bool {
+        self.context.use_fp16
     }
+
+    fn get_output(&mut self, input: &NetInput<'_>) -> Result<NetOutput, BackendError> {
+        let ctx = &self.context;
+        if input.x_len != ctx.nn_x_len || input.y_len != ctx.nn_y_len {
+            return Err(BackendError(format!(
+                "TensorRT backend: the engine is built for {}x{}, not {}x{}",
+                ctx.nn_x_len, ctx.nn_y_len, input.x_len, input.y_len
+            )));
+        }
+        if input.batch > self.engine.max_batch_size {
+            return Err(BackendError(format!(
+                "TensorRT backend: the engine is built for batches of {}, not {}",
+                self.engine.max_batch_size, input.batch
+            )));
+        }
+        ctx.run(&mut self.engine, input)
+    }
+}
+
+/// What ends the names that depend on how the mask nodes of an engine are built: the mark for
+/// an fp16 engine, nothing for an fp32 one, whose nodes were not changed.
+fn mask_mark(use_fp16: bool) -> &'static str {
+    if use_fp16 { MASK_FP16_MARK } else { "" }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn debug_dumps_are_named_by_board_precision_and_exactness() {
+        let dir = Path::new("dump");
+        assert_eq!(
+            debug_plan_base(dir, 19, 13, true, false),
+            dir.join("plan_19x13_fp16_max")
+        );
+        assert_eq!(
+            debug_plan_base(dir, 9, 9, false, true),
+            dir.join("plan_9x9_fp32_exact")
+        );
+    }
+
+    #[test]
+    fn only_fp16_names_carry_the_mask_mark() {
+        assert_eq!(mask_mark(true), "_maskfp16v2");
+        assert_eq!(mask_mark(false), "");
+    }
+
+    #[test]
+    fn batches_too_large_for_32_bit_ints_are_refused() {
+        // 2^31 - 2^24 elements at 1152 channels over 361 positions: 5123 rows.
+        assert!(check_batch_size(5123, 1152, 361).is_ok());
+        let e = check_batch_size(5124, 1152, 361).unwrap_err().0;
+        assert!(e.contains("at most 5123 is supported"), "{e}");
+    }
+
+    /// A handle for batches of up to `max` on 19x19.
+    fn handle(desc: &ModelDesc, settings: TrtSettings, max: usize) -> Box<dyn ComputeHandle> {
+        // The tests read the raw outputs, so without scale 8.
+        let model = TrtModel {
+            desc: desc.clone(),
+            scale8: false,
+            settings,
+        };
+        let context = model.create_context(&ContextParams::unlogged(19)).unwrap();
+        let params = HandleParams {
+            max_batch_size: max,
+            server_thread_idx: 0,
+        };
+        context.create_handle(&params).unwrap()
+    }
 
     /// Inputs for `batch` rows, different in each row, from a fixed pseudo-random sequence that
     /// starts at `seed`.
@@ -692,9 +871,8 @@ mod tests {
             home_data_dir: Some(root.join("build/trt-home")),
             ..TrtSettings::new()
         };
-        let net = TensorRt::new(&desc, false, 19, 19, settings).unwrap();
-        net.prepare(8).unwrap();
-        let run = |spatial: &[f32], global: &[f32], batch| {
+        let mut net = handle(&desc, settings, 8);
+        let mut run = |spatial: &[f32], global: &[f32], batch| {
             let input = NetInput {
                 batch,
                 x_len: 19,
@@ -703,7 +881,7 @@ mod tests {
                 global,
                 meta: None,
             };
-            net.apply(&input).unwrap()
+            net.get_output(&input).unwrap()
         };
         for (i, batch) in [3, 1, 5, 3, 8, 1, 3].into_iter().enumerate() {
             let (spatial, global) = rows(&desc, batch, u32::try_from(i).unwrap());
@@ -746,8 +924,7 @@ mod tests {
                 home_data_dir: Some(root.join("build/trt-home")),
                 ..TrtSettings::new()
             };
-            let net = TensorRt::new(&desc, false, 19, 19, settings).unwrap();
-            net.prepare(max).unwrap();
+            let mut net = handle(&desc, settings, max);
             for batch in [1, 4] {
                 if batch > max {
                     continue;
@@ -765,10 +942,10 @@ mod tests {
                     global: &global,
                     meta: None,
                 };
-                net.apply(&input).unwrap();
+                net.get_output(&input).unwrap();
                 let start = std::time::Instant::now();
                 for _ in 0..200 {
-                    net.apply(&input).unwrap();
+                    net.get_output(&input).unwrap();
                 }
                 let ms = start.elapsed().as_secs_f64() * 1000.0 / 200.0;
                 eprintln!("engine for {max}, batch {batch}: {ms:.2} ms per call");

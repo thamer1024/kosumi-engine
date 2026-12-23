@@ -12,3 +12,13 @@
 {"id": "unknown_bad_avoid", "maxVisits": 1, "moves": [], "rules": "japanese", "komi": 6.5, "boardXSize": 9, "boardYSize": 9, "overrideSettings": {"fooKey": 1}, "avoidMoves": 3}
 {"id": "bad_rules_bad_override", "maxVisits": 1, "moves": [], "rules": "nonsense", "komi": 6.5, "boardXSize": 9, "boardYSize": 9, "overrideSettings": {"cpuctExploration": 99}}
 {"id": "human_bad_pvlen", "maxVisits": 1, "moves": [], "rules": "japanese", "komi": 6.5, "boardXSize": 9, "boardYSize": 9, "overrideSettings": {"humanSLProfile": "rank_5k"}, "analysisPVLen": 0}
+{"id":"empty_default","boardXSize":9,"boardYSize":9,"rules":"japanese","komi":6.5,"moves":[["b","E5"]],"maxVisits":1,"overrideSettings":{"cpuctExploration":""}}
+{"id":"empty_unknown","boardXSize":9,"boardYSize":9,"rules":"japanese","komi":6.5,"moves":[["b","E5"]],"maxVisits":1,"overrideSettings":{"noSuchKey":""}}
+{"id":"empty_profile","boardXSize":9,"boardYSize":9,"rules":"japanese","komi":6.5,"moves":[["b","E5"]],"maxVisits":1,"overrideSettings":{"humanSLProfile":""}}
+{"id":"startup_key","boardXSize":9,"boardYSize":9,"rules":"japanese","komi":6.5,"moves":[["b","E5"]],"maxVisits":1,"overrideSettings":{"numAnalysisThreads":2}}
+{"id":"threads_alias","boardXSize":9,"boardYSize":9,"rules":"japanese","komi":6.5,"moves":[["b","E5"]],"maxVisits":1,"overrideSettings":{"numSearchThreadsPerAnalysisThread":1}}
+{"id":"threads","boardXSize":9,"boardYSize":9,"rules":"japanese","komi":6.5,"moves":[["b","E5"]],"maxVisits":1,"overrideSettings":{"numSearchThreads":1}}
+{"id":"perspective","boardXSize":9,"boardYSize":9,"rules":"japanese","komi":6.5,"moves":[["b","E5"]],"maxVisits":1,"overrideSettings":{"reportAnalysisWinratesAs":"BLACK"}}
+{"id":"visit_cap_one","boardXSize":9,"boardYSize":9,"rules":"japanese","komi":6.5,"moves":[["b","E5"]],"maxVisits":1,"overrideSettings":{"visitCapContempt":1}}
+{"id":"pv_len","boardXSize":9,"boardYSize":9,"rules":"japanese","komi":6.5,"moves":[["b","E5"]],"maxVisits":1,"overrideSettings":{"analysisPVLen":3}}
+{"id":"empty_visits","boardXSize":9,"boardYSize":9,"rules":"japanese","komi":6.5,"moves":[["b","E5"]],"maxVisits":2,"overrideSettings":{"maxVisits":"","rootPolicyTemperature":""}}

@@ -1,4 +1,4 @@
-//! The layers of KataGo 1.18.1's CUDA backend (`cpp/neuralnet/cudaandrocmbackend.inc`, the
+//! The layers of KataGo 1.19.0's CUDA backend (`cpp/neuralnet/cudaandrocmbackend.inc`, the
 //! `KATAGO_GPU_CUDA` path): `CudaHandles`, `CudnnManager`, `ScratchBuffers`, the layers, the
 //! blocks, the trunk and the heads.
 //!
@@ -8,7 +8,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use cudarc::cublas::CudaBlas;
 use cudarc::cublas::sys::{cublasOperation_t, cublasSgemm_v2};
@@ -17,7 +17,7 @@ use cudarc::driver::{CudaContext, CudaSlice, CudaStream, DevicePtr};
 use half::f16;
 
 use super::blas::{self, HALF_ONE, HALF_ZERO};
-use super::helpers::{self as hp, DevPtr, ScaleBiasBufs};
+use super::helpers::{self as hp, DevPtr, MmaAccumulation, ScaleBiasBufs};
 use super::kernels::Kernels;
 use super::transformer::{RmsNormLayer, TransformerAttentionBlock, TransformerFfnBlock};
 use crate::nn::backend::BackendError;
@@ -144,6 +144,8 @@ pub(crate) struct CudaHandles {
     pub(crate) use_1x1_matmul_mode: Option<bool>,
     /// Whether the tensor-core flash attention runs.
     pub(crate) mma_attention_enabled: bool,
+    /// `cudaMmaAttentionFP16Accum`.
+    pub(crate) mma_accumulation: MmaAccumulation,
     /// `cudaFuseResidualNorm`.
     pub(crate) fuse_residual_norm: bool,
     /// `cudaCombineQKV`.
@@ -203,6 +205,7 @@ impl CudaHandles {
             major_compute_capability: major,
             use_1x1_matmul_mode: None,
             mma_attention_enabled: false,
+            mma_accumulation: MmaAccumulation::Fp16,
             fuse_residual_norm: true,
             combine_qkv: true,
         })
@@ -216,6 +219,10 @@ impl CudaHandles {
         &self.kernels
     }
 }
+
+/// Held while cuDNN picks convolution algorithms, which it keeps in a map of the process that is not
+/// safe to change from two handles at once. KataGo 1.19.0 `gpuLibraryPlanningMutex`.
+static PLANNING: Mutex<()> = Mutex::new(());
 
 /// cuDNN tensor descriptors, one for each batch size, KataGo's
 /// `ByBatchSize<cudnnTensorDescriptor_t>`.
@@ -628,6 +635,7 @@ impl ConvLayer {
             let mut results = [unsafe { std::mem::zeroed::<dnn::cudnnConvolutionFwdAlgoPerf_t>() };
                 2 * ALGO_COUNT];
             let mut returned = -1;
+            let planning = PLANNING.lock().unwrap_or_else(PoisonError::into_inner);
             // SAFETY: the descriptors are alive; `results` has room for the count asked.
             let got = unsafe {
                 dnn::cudnnGetConvolutionForwardAlgorithm_v7(
@@ -641,6 +649,7 @@ impl ConvLayer {
                     results.as_mut_ptr(),
                 )
             };
+            drop(planning);
             dnn_check(got, name)?;
             if returned <= 0 {
                 return Err(err(

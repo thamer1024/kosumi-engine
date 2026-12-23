@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Writes the OpenCL kernel sources of KataGo 1.18.1 into crates/kosumi-engine/src/nn/opencl/kernels.
+"""Writes the OpenCL kernel sources of KataGo 1.19.0 into crates/kosumi-engine/src/nn/opencl/kernels.
 
 Each `string OpenCLKernels::NAME = ...;` in reference/katago-src/cpp/neuralnet/openclkernels.cpp
 becomes NAME.cl, holding exactly the string KataGo builds at run time: its pieces (other kernel

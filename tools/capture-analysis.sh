@@ -5,7 +5,7 @@
 #   tools/capture-analysis.sh REQUESTS.jsonl [TIMEOUT_SECONDS]
 #
 # Writes REQUESTS.katago.jsonl (stdout) next to the request file, and the stderr of the run
-# to build/capture/NAME.stderr. Uses reference/model/katago (Eigen CPU), the b10c128 model and
+# to build/capture/NAME.stderr. Uses build/katago-1.19.0/katago (Eigen CPU), the b10c128 model and
 # tests/data/config/analysis_threads4.cfg, with logs under build/katago-logs.
 # Extra overrides can be given in the OVERRIDE environment variable ("key=value, ...").
 # HUMAN=1 also passes the b18c384nbt-humanv0 model as -human-model. MODEL=FILE uses the model
@@ -25,7 +25,7 @@ overrides="logDir=$repo_root/build/katago-logs"
 human_args=()
 [ -n "${HUMAN:-}" ] && human_args=(-human-model "$repo_root/reference/model/b18c384nbt-humanv0.bin.gz")
 
-timeout --kill-after=10 "$limit" "$repo_root/reference/model/katago" analysis \
+timeout --kill-after=10 "$limit" "$repo_root/build/katago-1.19.0/katago" analysis \
     -model "$repo_root/reference/model/${MODEL:-kata1-b10c128-s1141046784-d204142634.txt.gz}" \
     "${human_args[@]}" \
     -config "$repo_root/tests/data/config/analysis_threads4.cfg" \

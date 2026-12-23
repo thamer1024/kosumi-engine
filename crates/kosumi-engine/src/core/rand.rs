@@ -156,6 +156,25 @@ impl Rand {
         }
     }
 
+    /// An index into `cum_rel_probs`, the running sums of relative probabilities, drawn by
+    /// them. KataGo `Rand::nextIndexCumulative`.
+    ///
+    /// # Panics
+    ///
+    /// `cum_rel_probs` is empty, or its last sum is not positive and finite, where KataGo
+    /// throws.
+    pub fn next_index_cumulative(&mut self, cum_rel_probs: &[f64]) -> usize {
+        let sum = *cum_rel_probs.last().expect("at least one probability");
+        assert!(sum.is_finite() && sum > 0.0, "the probabilities have a sum");
+        let d = self.next_f64() * sum;
+        let idx = cum_rel_probs.partition_point(|&c| c <= d);
+        if idx < cum_rel_probs.len() {
+            return idx;
+        }
+        // Only when `d` rounds to `sum`: the last index with a positive probability.
+        cum_rel_probs.partition_point(|&c| c < sum)
+    }
+
     /// A gamma-distributed value with shape `a` and scale 1, by Marsaglia and Tsang's
     /// method. KataGo `Rand::nextGamma`.
     ///
@@ -246,6 +265,25 @@ mod tests {
         ];
         for e in expected {
             assert_eq!(pcg.next_u32(), e);
+        }
+    }
+
+    /// KataGo 1.19.0 `cpp/core/rand.cpp` `Rand::runTests`, "nextIndexCumulative tests".
+    #[test]
+    fn next_index_cumulative_matches_katago() {
+        let mut rand = Rand::from_seed("nextIndexCumulative tests");
+        let cum_probs = [1.0, 5.0, 7.5, 8.0, 10.0];
+        let mut frequencies = [0; 5];
+        for _ in 0..10000 {
+            frequencies[rand.next_index_cumulative(&cum_probs)] += 1;
+        }
+        assert_eq!(frequencies, [1014, 3923, 2469, 525, 2069]);
+        // An index without probability is never drawn.
+        assert_eq!(rand.next_index_cumulative(&[0.0, 1.0, 1.0]), 1);
+        // Nor with the smallest sum, half of whose draws round to the sum itself.
+        let tiny = f64::from_bits(1);
+        for _ in 0..20 {
+            assert_eq!(rand.next_index_cumulative(&[0.0, tiny, tiny]), 1);
         }
     }
 

@@ -3,9 +3,12 @@
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
-use super::super::backend::{Backend, BackendError, BatchPolicy, NetInput, NetOutput};
+use super::super::backend::{
+    BackendError, BatchPolicy, ComputeContext, ComputeHandle, ContextParams, HandleParams,
+    LoadedModel, ModelHeader, NetInput, NetOutput, SharedHandle,
+};
 use super::super::compute::transformer::RopeTables;
 use super::super::desc::{
     Activation, ActivationLayerDesc, BatchNormLayerDesc, Block as BlockDesc, ConvLayerDesc,
@@ -825,19 +828,70 @@ impl Run<'_> {
     }
 }
 
-impl Backend for GpuNet {
+/// A model to run on a GPU through wgpu.
+pub(crate) struct WgpuModel<'a> {
+    pub(crate) desc: &'a ModelDesc,
+    /// Compute in fp16 where the adapter can.
+    pub(crate) fp16: bool,
+}
+
+impl LoadedModel for WgpuModel<'_> {
+    fn desc(&self) -> &ModelDesc {
+        self.desc
+    }
+
+    fn create_context(&self, _: &ContextParams) -> Result<Arc<dyn ComputeContext>, ModelError> {
+        let gpu = super::wgpu_dev::Gpu::new(self.fp16)?;
+        let using_fp16 = gpu.is_half();
+        Ok(Arc::new(GpuContext {
+            net: GpuNet::new(self.desc, Box::new(gpu))?,
+            header: self.desc.into(),
+            using_fp16,
+        }))
+    }
+}
+
+/// The net on the GPU, which keeps a plan for each batch under way and so runs for any server
+/// thread.
+struct GpuContext {
+    net: GpuNet,
+    header: ModelHeader,
+    using_fp16: bool,
+}
+
+impl ComputeContext for GpuContext {
     fn name(&self) -> &'static str {
-        self.dev.backend_name()
+        self.net.dev.backend_name()
     }
 
     fn device(&self) -> String {
-        self.dev.device_name()
+        self.net.dev.device_name()
     }
 
     fn batch_policy(&self) -> BatchPolicy {
         BatchPolicy::Dynamic
     }
 
+    fn model_header(&self) -> &ModelHeader {
+        &self.header
+    }
+
+    fn create_handle(
+        self: Arc<Self>,
+        _: &HandleParams,
+    ) -> Result<Box<dyn ComputeHandle>, BackendError> {
+        let using_fp16 = self.using_fp16;
+        let run = |c: &Self, input: &NetInput<'_>| c.net.apply(input);
+        Ok(Box::new(SharedHandle::new(self, run, using_fp16)))
+    }
+}
+
+impl GpuNet {
+    /// Runs the net on a batch, on a plan no other thread's batch is using.
+    ///
+    /// # Errors
+    ///
+    /// The device failed.
     fn apply(&self, input: &NetInput<'_>) -> Result<NetOutput, BackendError> {
         let dev = self.dev.as_ref();
         let area = input.x_len * input.y_len;
@@ -1084,7 +1138,7 @@ mod tests {
                 global: &global,
                 meta: (meta_channels > 0).then_some(meta.as_slice()),
             };
-            let want = Backend::apply(cpu, &input).unwrap();
+            let want = cpu.apply(&input);
             let got = gpu.apply(&input).unwrap();
             for (name, w, g) in [
                 ("policy", &want.policy, &got.policy),
@@ -1135,10 +1189,7 @@ mod tests {
                 .iter()
                 .map(|&size| inputs(2, size, 0))
                 .collect();
-            let wants: Vec<_> = boards
-                .iter()
-                .map(|b| Backend::apply(&cpu, &input(b)).unwrap().policy)
-                .collect();
+            let wants: Vec<_> = boards.iter().map(|b| cpu.apply(&input(b)).policy).collect();
             std::thread::scope(|scope| {
                 for (b, want) in boards.iter().zip(&wants) {
                     let (gpu, name) = (&gpu, &name);

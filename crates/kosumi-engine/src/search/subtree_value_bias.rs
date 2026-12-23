@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
+use super::filled::{FILLED_SHARDS_REMEMBERED, FilledShards};
 use crate::core::hash::Hash128;
 use crate::core::rand::Rand;
 use crate::game::board::{Board, Loc, MAX_ARR_SIZE, Player};
@@ -164,24 +165,49 @@ type EntryMap = BTreeMap<Hash128, Arc<SubtreeValueBiasEntry>>;
 #[derive(Debug)]
 pub struct SubtreeValueBiasTable {
     entries: Box<[Mutex<EntryMap>]>,
+    /// The shards entries were made in and may still be in. Not in KataGo.
+    filled: FilledShards,
 }
 
 impl SubtreeValueBiasTable {
     /// KataGo `SubtreeValueBiasTable::SubtreeValueBiasTable`.
     #[must_use]
     pub fn new(num_shards: u32) -> Self {
+        Self::with_remembered(num_shards, FILLED_SHARDS_REMEMBERED)
+    }
+
+    /// A table that remembers the shards of up to `remembered` new entries.
+    fn with_remembered(num_shards: u32, remembered: usize) -> Self {
         Self {
             entries: (0..num_shards.max(1))
                 .map(|_| Mutex::new(BTreeMap::new()))
                 .collect(),
+            filled: FilledShards::new(remembered),
         }
     }
 
     /// KataGo `SubtreeValueBiasTable::clearUnusedSynchronous`.
+    ///
+    /// KataGo looks at every shard; this looks only at those entries were made in, when few
+    /// enough were made for those to be known. The entries removed are the same.
     pub fn clear_unused_synchronous(&mut self) {
-        for shard in &mut self.entries {
-            let map = shard.get_mut().unwrap_or_else(PoisonError::into_inner);
+        let shards = match self.filled.take() {
+            Some(mut filled) => {
+                filled.sort_unstable();
+                filled.dedup();
+                filled
+            }
+            None => (0..u32::try_from(self.entries.len()).expect("a u32 of shards")).collect(),
+        };
+        for shard in shards {
+            let map = self.entries[shard as usize]
+                .get_mut()
+                .unwrap_or_else(PoisonError::into_inner);
             map.retain(|_, e| Arc::strong_count(e) > 1);
+            // An entry still held is looked at again by the next clearing.
+            if !map.is_empty() {
+                self.filled.note(shard);
+            }
         }
     }
 
@@ -205,7 +231,12 @@ impl SubtreeValueBiasTable {
         let mut map = self.entries[sub_map_idx]
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        Arc::clone(map.entry(hash).or_default())
+        let entry = map.entry(hash).or_insert_with(|| {
+            self.filled
+                .note(u32::try_from(sub_map_idx).expect("a u32 of shards"));
+            Arc::default()
+        });
+        Arc::clone(entry)
     }
 }
 
@@ -235,5 +266,45 @@ mod tests {
         table.clear_unused_synchronous();
         let again = table.get(Player::Black, a, b, &far);
         assert!(again.with_lock(|e| e.weight_sum) == 0.0);
+    }
+
+    fn num_entries(table: &SubtreeValueBiasTable) -> usize {
+        let len = |s: &Mutex<EntryMap>| s.lock().unwrap().len();
+        table.entries.iter().map(len).sum()
+    }
+
+    /// An entry still held stays through a clearing, and the clearing after it is let go
+    /// removes it.
+    #[test]
+    fn a_held_entry_is_cleared_once_let_go() {
+        let board = Board::new(9, 9).unwrap();
+        let mut table = SubtreeValueBiasTable::new(16);
+        let (a, b) = (Loc::new(2, 2, 9), Loc::new(4, 4, 9));
+        let held = table.get(Player::Black, a, b, &board);
+        drop(table.get(Player::White, a, b, &board));
+        table.clear_unused_synchronous();
+        assert_eq!(num_entries(&table), 1);
+        assert!(Arc::ptr_eq(&held, &table.get(Player::Black, a, b, &board)));
+        drop(held);
+        table.clear_unused_synchronous();
+        assert_eq!(num_entries(&table), 0);
+    }
+
+    /// More entries than are remembered: every shard is cleared.
+    #[test]
+    fn many_entries_are_cleared_from_every_shard() {
+        let board = Board::new(9, 9).unwrap();
+        let mut table = SubtreeValueBiasTable::with_remembered(16, 2);
+        let a = Loc::new(2, 2, 9);
+        for x in 3..7 {
+            drop(table.get(Player::Black, a, Loc::new(x, 4, 9), &board));
+        }
+        let held = table.get(Player::White, a, Loc::new(4, 4, 9), &board);
+        assert_eq!(num_entries(&table), 5);
+        table.clear_unused_synchronous();
+        assert_eq!(num_entries(&table), 1);
+        drop(held);
+        table.clear_unused_synchronous();
+        assert_eq!(num_entries(&table), 0);
     }
 }

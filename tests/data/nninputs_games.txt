@@ -1,14 +1,22 @@
-# SEED SIZE RULES NUMMOVES PASS_PERCENT PREVENT_ENCORE NNLEN : tools/cpp-probe/nninputs_random
-n1 9 japanese 600 2 0 9
-n2 9 chinese 600 2 0 19
-n3 13 aga-button 600 2 0 13
-n4 7 koSITUATIONALscoreAREAtaxALLsui1 800 1 0 7
-n5 5 koPOSITIONALscoreTERRITORYsui0 1500 1 0 19
-n6 9 japanese 400 10 1 9
-n7 7 tromp-taylor 800 1 0 9
-n8 19 chinese 500 1 0 19
-n9 7 koSPIGHTscoreTERRITORYtaxALLsui1 1000 1 0 7
-s2 3 koSITUATIONALscoreAREAsui0 3000 0 0 3
-s6 3 koSITUATIONALscoreAREAsui0 3000 0 0 5
-t7 4 koPOSITIONALscoreTERRITORYsui0 3000 0 0 4
-t20 4 koPOSITIONALscoreTERRITORYsui0 3000 0 0 19
+# SEED SIZE RULES NUMMOVES PASS_PERCENT PREVENT_ENCORE NNLEN BREAK_KO_PERCENT : tools/cpp-probe/nninputs_random
+n1 9 japanese 600 2 0 9 0
+n2 9 chinese 600 2 0 19 0
+n3 13 aga-button 600 2 0 13 0
+n4 7 koSITUATIONALscoreAREAtaxALLsui1 800 1 0 7 0
+n5 5 koPOSITIONALscoreTERRITORYsui0 1500 1 0 19 0
+n6 9 japanese 400 10 1 9 0
+n7 7 tromp-taylor 800 1 0 9 0
+n8 19 chinese 500 1 0 19 0
+n9 7 koSPIGHTscoreTERRITORYtaxALLsui1 1000 1 0 7 0
+s2 3 koSITUATIONALscoreAREAsui0 3000 0 0 3 0
+s6 3 koSITUATIONALscoreAREAsui0 3000 0 0 5 0
+t7 4 koPOSITIONALscoreTERRITORYsui0 3000 0 0 4 0
+t20 4 koPOSITIONALscoreTERRITORYsui0 3000 0 0 19 0
+# Games whose ladder features differ between KataGo 1.18.1 and 1.19.0.
+L38 7 japanese 400 1 0 7 0
+L79 19 chinese 400 1 0 19 0
+L144 19 chinese 400 1 0 19 0
+# Games with moves that break the ko rule, which cut the history short.
+k1 7 japanese 400 1 0 7 50
+k2 5 chinese 600 1 0 5 50
+k3 9 tromp-taylor 600 1 0 13 50

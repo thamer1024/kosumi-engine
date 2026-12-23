@@ -291,17 +291,50 @@ fn choose_adapter() -> Result<wgpu::Adapter, BackendError> {
     request(None).map_err(err)
 }
 
+/// Refuses a system where the adapter is a program on the CPU, such as Mesa's llvmpipe or
+/// Windows' Basic Render Driver, unless `WGPU_ADAPTER_NAME` asks for it. For
+/// [`crate::nn::backend::BackendKind::Auto`]. With no adapter at all, the start that follows says so.
+pub(crate) fn check_not_a_cpu() -> Result<(), BackendError> {
+    if std::env::var_os("WGPU_ADAPTER_NAME").is_some() {
+        return Ok(());
+    }
+    let info = choose_adapter()?.get_info();
+    if info.device_type == wgpu::DeviceType::Cpu {
+        return Err(BackendError(format!(
+            "wgpu: the only GPU is a program on the CPU ({}), where the CPU backend is faster",
+            info.name
+        )));
+    }
+    Ok(())
+}
+
 impl Gpu {
     /// Opens the adapter [`choose_adapter`] picks, with buffers in fp16 when `half` and the adapter has `shader-f16` (in f32
     /// otherwise, as [`Self::is_half`] tells).
     ///
     /// # Errors
     ///
-    /// No adapter or device could be had.
+    /// No adapter or device could be had, or this is the iOS simulator.
     pub(crate) fn new(half: bool) -> Result<Self, BackendError> {
+        // wgpu-hal 31.0.1 runs a render ICB probe when it opens a Metal device
+        // (`icb_probe::supports_render_icb`), which the iOS simulator's Metal aborts on
+        // (`MTLReportFailure` in `newIndirectCommandBufferWithDescriptor`), and
+        // `STRICT_WEBGPU_COMPLIANCE`, which skips the probe, refuses the simulator's adapter.
+        // So wgpu is not opened there (docs/ipad-app.md).
+        if cfg!(target_abi = "sim") {
+            return Err(BackendError(
+                "wgpu is not used on the iOS simulator: wgpu-hal's render ICB probe aborts there"
+                    .to_owned(),
+            ));
+        }
         let adapter = choose_adapter()?;
         let info = adapter.get_info();
-        let mut limits = wgpu::Limits::default().using_resolution(adapter.limits());
+        // The defaults, lowered to what the adapter has where it has less: the iOS simulator's
+        // Metal has 15 inter-stage variables where the defaults ask 16, which no compute
+        // kernel uses but which fails the whole request (docs/ipad-app.md).
+        let mut limits = wgpu::Limits::default()
+            .using_resolution(adapter.limits())
+            .or_worse_values_from(&adapter.limits());
         // The net's largest buffers, such as im2col patches, are far above the defaults.
         limits.max_storage_buffer_binding_size = adapter.limits().max_storage_buffer_binding_size;
         limits.max_buffer_size = adapter.limits().max_buffer_size;
@@ -597,7 +630,6 @@ impl Gpu {
 
     /// A storage buffer of `n` zeros (at least one, since empty bindings are not allowed).
     /// Whether buffers hold fp16 (the device's name also says so).
-    #[cfg(test)]
     pub(crate) fn is_half(&self) -> bool {
         self.half
     }

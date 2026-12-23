@@ -35,3 +35,6 @@ koSIMPLEkomi1e6
 {"foo":1}
 {"ko":"SIMPLE",
 {}
+komi400
+komi-400
+komi400.5

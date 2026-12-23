@@ -402,10 +402,10 @@
     typedef real realM;
     typedef realstore realstoreM;
     #if PRECISION_STORAGE == 16 && PRECISION == 32
-        #define LOADGLOBALM(__buf,__x) vloada_half((__x),(const __global half*)(__buf))
+        #define LOADGLOBALM(__buf,__x) vload_half((__x),(const __global half*)(__buf))
         #define LOADGLOBALTOVECM(__buf,__x) vload_half((__x),(__buf))
-        #define LOADLOCALM(__buf,__x) vloada_half((__x),(LOCAL_PTR half*)(__buf))
-        #define STOREGLOBALM(__buf,__x,__val) vstorea_half((__val),(__x),(__global half*)(__buf))
+        #define LOADLOCALM(__buf,__x) vload_half((__x),(LOCAL_PTR half*)(__buf))
+        #define STOREGLOBALM(__buf,__x,__val) vstore_half((__val),(__x),(__global half*)(__buf))
     #else
         #define LOADGLOBALM(__buf,__x) ((__buf)[(__x)])
         #define LOADGLOBALTOVECM(__buf,__x) ((__buf)[(__x)])
@@ -475,10 +475,10 @@
     typedef real realN;
     typedef realstore realstoreN;
     #if PRECISION_STORAGE == 16 && PRECISION == 32
-        #define LOADGLOBALN(__buf,__x) vloada_half((__x),(const __global half*)(__buf))
+        #define LOADGLOBALN(__buf,__x) vload_half((__x),(const __global half*)(__buf))
         #define LOADGLOBALTOVECN(__buf,__x) vload_half((__x),(__buf))
-        #define LOADLOCALN(__buf,__x) vloada_half((__x),(LOCAL_PTR half*)(__buf))
-        #define STOREGLOBALN(__buf,__x,__val) vstorea_half((__val),(__x),(__global half*)(__buf))
+        #define LOADLOCALN(__buf,__x) vload_half((__x),(LOCAL_PTR half*)(__buf))
+        #define STOREGLOBALN(__buf,__x,__val) vstore_half((__val),(__x),(__global half*)(__buf))
     #else
         #define LOADGLOBALN(__buf,__x) ((__buf)[(__x)])
         #define LOADGLOBALTOVECN(__buf,__x) ((__buf)[(__x)])
@@ -677,7 +677,7 @@ INLINE_FUNC realM GlobalToPrivateA(const __global realstoreM* restrict agm, cons
 
 // Same as above, but now for the B input matrix
 #if SB == 0 && GEMMK == 0
-INLINE_FUNC realN GlobalToPrivateB(const __global realN* restrict bgm, const int _ni,
+INLINE_FUNC realN GlobalToPrivateB(const __global realstoreN* restrict bgm, const int _ni,
                                    const int kSizeN, const int idk) {
   // Computes the indices based on strided/non-strided access
   #if STRN == 0

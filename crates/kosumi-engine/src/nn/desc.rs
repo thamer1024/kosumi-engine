@@ -10,7 +10,7 @@ use std::fmt;
 use std::io::Read;
 use std::path::Path;
 
-/// Newest model format version KataGo 1.18.1 reads. KataGo
+/// Newest model format version KataGo 1.19.0 reads. KataGo
 /// `NNModelVersion::latestModelVersionImplemented`.
 pub const LATEST_MODEL_VERSION: i32 = 17;
 
@@ -31,6 +31,24 @@ impl fmt::Display for ModelError {
 impl std::error::Error for ModelError {}
 
 type Result<T> = std::result::Result<T, ModelError>;
+
+/// The largest filter side, channel count and attention head count or size taken from a model
+/// file, far above any real model, so that the sizes computed from a malformed file do not
+/// overflow. KataGo 1.19.0 `cpp/neuralnet/desc.cpp` `MAX_CONV_SIZE`, `MAX_LAYER_CHANNELS` and
+/// `MAX_ATTENTION_HEADS_OR_DIM`.
+const MAX_CONV_SIZE: i32 = 1024;
+/// See [`MAX_CONV_SIZE`].
+const MAX_LAYER_CHANNELS: i32 = 1 << 20;
+/// See [`MAX_CONV_SIZE`].
+const MAX_ATTENTION_HEADS_OR_DIM: i32 = 4096;
+
+/// The product of `dims`, positive and within the limits above, if a layer may have that many
+/// weights: the backends index them with 32 bits.
+fn weight_count(dims: &[i32]) -> Option<usize> {
+    dims.iter()
+        .try_fold(1i32, |n, &d| n.checked_mul(d))
+        .and_then(|n| usize::try_from(n).ok())
+}
 
 fn err<T>(message: impl Into<String>) -> Result<T> {
     Err(ModelError(message.into()))
@@ -98,7 +116,8 @@ impl Reader<'_> {
 
     /// Reads `n` weights. KataGo `readFloats`.
     fn floats(&mut self, n: usize, name: &str) -> Result<Vec<f32>> {
-        let mut buf = Vec::with_capacity(n);
+        // A malformed file may ask for more weights than it has bytes.
+        let mut buf = Vec::with_capacity(n.min(self.data.len()));
         if self.binary_floats {
             self.binary_header(name)?;
             let bytes = self.data.get(self.pos..self.pos + 4 * n).ok_or_else(|| {
@@ -124,10 +143,16 @@ impl Reader<'_> {
                 buf.push(x);
             }
         }
-        if buf.iter().any(|x| !x.is_finite()) {
-            return err(format!(
-                "{name}: Nan or infinite neural net weight or parameter"
-            ));
+        for x in &mut buf {
+            if !x.is_finite() {
+                return err(format!(
+                    "{name}: Nan or infinite neural net weight or parameter"
+                ));
+            }
+            // Too small to matter, and very slow to compute with on a CPU (KataGo 1.19.0).
+            if x.is_subnormal() {
+                *x = 0.0;
+            }
         }
         Ok(buf)
     }
@@ -201,6 +226,17 @@ impl ConvLayerDesc {
                 "{name}: convolution filter sizes must be odd, found even sizes"
             ));
         }
+        if conv_y_size > MAX_CONV_SIZE || conv_x_size > MAX_CONV_SIZE {
+            return err(format!("{name}: convolution filter size too large"));
+        }
+        if in_channels > MAX_LAYER_CHANNELS || out_channels > MAX_LAYER_CHANNELS {
+            return err(format!("{name}: number of in or out channels too large"));
+        }
+        let Some(num_weights) =
+            weight_count(&[conv_y_size, conv_x_size, in_channels, out_channels])
+        else {
+            return err(format!("{name}: too many convolution weights"));
+        };
         let (ys, xs, ics, ocs) = (
             conv_y_size as usize,
             conv_x_size as usize,
@@ -208,7 +244,7 @@ impl ConvLayerDesc {
             out_channels as usize,
         );
         // The file orders weights y, x, ic, oc.
-        let floats = r.floats(ys * xs * ics * ocs, &name)?;
+        let floats = r.floats(num_weights, &name)?;
         let mut weights = vec![0.0; floats.len()];
         let mut idx = 0;
         for y in 0..ys {
@@ -438,7 +474,13 @@ impl MatMulLayerDesc {
                 "{name}: number of in and out channels must be positive"
             ));
         }
-        let weights = r.floats(in_channels as usize * out_channels as usize, &name)?;
+        if in_channels > MAX_LAYER_CHANNELS || out_channels > MAX_LAYER_CHANNELS {
+            return err(format!("{name}: number of in or out channels too large"));
+        }
+        let Some(num_weights) = weight_count(&[in_channels, out_channels]) else {
+            return err(format!("{name}: too many matmul weights"));
+        };
+        let weights = r.floats(num_weights, &name)?;
         Ok(Self {
             name,
             in_channels,
@@ -775,6 +817,14 @@ impl TransformerAttentionDesc {
         if q_head_dim < 1 || v_head_dim < 1 {
             return err(format!("{name}: head dims must be positive"));
         }
+        if [num_heads, num_kv_heads, q_head_dim, v_head_dim]
+            .iter()
+            .any(|&n| n > MAX_ATTENTION_HEADS_OR_DIM)
+        {
+            return err(format!(
+                "{name}: transformer attention head count or head dim too large"
+            ));
+        }
         if use_rope && q_head_dim % 2 != 0 {
             return err(format!(
                 "{name}: qHeadDim ({q_head_dim}) must be even when RoPE is used"
@@ -809,6 +859,31 @@ impl TransformerAttentionDesc {
                 out_proj.in_channels,
                 "numHeads*vHeadDim",
                 num_heads * v_head_dim,
+            ),
+            // The block's inputs and output all have the trunk's channels.
+            (
+                "preLN.numChannels",
+                pre_ln.num_channels,
+                "qProj.inChannels",
+                q_proj.in_channels,
+            ),
+            (
+                "kProj.inChannels",
+                k_proj.in_channels,
+                "qProj.inChannels",
+                q_proj.in_channels,
+            ),
+            (
+                "vProj.inChannels",
+                v_proj.in_channels,
+                "qProj.inChannels",
+                q_proj.in_channels,
+            ),
+            (
+                "outProj.outChannels",
+                out_proj.out_channels,
+                "qProj.inChannels",
+                q_proj.in_channels,
             ),
         ] {
             if actual != expected {
@@ -902,6 +977,12 @@ impl TransformerFfnDesc {
         };
         let linear2 = MatMulLayerDesc::read(r)?;
         let mut checks = vec![
+            (
+                "preLN.numChannels",
+                pre_ln.num_channels,
+                "numChannels",
+                num_channels,
+            ),
             (
                 "linear1.inChannels",
                 linear1.in_channels,
@@ -1959,48 +2040,66 @@ impl ModelDesc {
     }
 
     fn load_inner(path: &Path, lower: &str) -> Result<Self> {
-        let read_file = || {
-            std::fs::read(path)
-                .map_err(|e| ModelError(format!("Could not open file {}: {e}", path.display())))
-        };
-        let mut file_bytes = None;
-        let mut desc = if lower.ends_with(".onnx") || lower.ends_with(".onnx.gz") {
+        if lower.ends_with(".onnx") || lower.ends_with(".onnx.gz") {
             return err(
                 "Only the TensorRT and ONNX backends can load .onnx model files, KataGo normally requires a .bin.gz model.",
             );
-        } else if lower.ends_with(".txt") {
-            Self::read(file_bytes.insert(read_file()?), false)?
-        } else if lower.ends_with(".bin") {
-            Self::read(file_bytes.insert(read_file()?), true)?
-        } else if lower.ends_with(".gz") {
-            let mut data = Vec::new();
-            flate2::read::MultiGzDecoder::new(&file_bytes.insert(read_file()?)[..])
-                .read_to_end(&mut data)
-                .map_err(|e| ModelError(format!("Error decompressing {}: {e}", path.display())))?;
-            let binary_floats = !lower.ends_with(".txt.gz");
-            match Self::read(&data, binary_floats) {
-                Err(e) if binary_floats && !lower.ends_with(".bin.gz") => Self::read(&data, false).map_err(|e2| {
-                    ModelError(format!(
-                        "Could neither parse .gz model as .txt.gz model nor as .bin.gz model, errors were:\n{}\n{}",
-                        e2.0, e.0
-                    ))
-                })?,
-                result => result?,
-            }
-        } else {
+        }
+        if ![".txt", ".bin", ".gz"].iter().any(|e| lower.ends_with(e)) {
             return err(
                 "Model file should end with .txt, .bin, .txt.gz, .bin.gz, or possibly just .gz. (If it doesn't have one of these extensions already, it's probably the wrong file, renaming will probably NOT help).",
             );
-        };
-        if let Some(bytes) = &file_bytes {
-            desc.sha256 = sha2::Sha256::digest(bytes)
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect();
         }
+        let bytes = std::fs::read(path)
+            .map_err(|e| ModelError(format!("Could not open file {}: {e}", path.display())))?;
+        let (desc, sha256) = with_sha256(&bytes, || Self::parse(path, lower, &bytes));
+        let mut desc = desc?;
+        desc.sha256 = sha256;
         desc.transform_to_reduce_activations();
         Ok(desc)
     }
+
+    /// Reads the model in a file's `bytes`, whose format the end of its name tells.
+    fn parse(path: &Path, lower: &str, bytes: &[u8]) -> Result<Self> {
+        if !lower.ends_with(".gz") {
+            return Self::read(bytes, lower.ends_with(".bin"));
+        }
+        let mut data = Vec::new();
+        flate2::read::MultiGzDecoder::new(bytes)
+            .read_to_end(&mut data)
+            .map_err(|e| ModelError(format!("Error decompressing {}: {e}", path.display())))?;
+        let binary_floats = !lower.ends_with(".txt.gz");
+        match Self::read(&data, binary_floats) {
+            Err(e) if binary_floats && !lower.ends_with(".bin.gz") => Self::read(&data, false).map_err(|e2| {
+                ModelError(format!(
+                    "Could neither parse .gz model as .txt.gz model nor as .bin.gz model, errors were:\n{}\n{}",
+                    e2.0, e.0
+                ))
+            }),
+            result => result,
+        }
+    }
+}
+
+/// What `work` returns, and the SHA-256 of `bytes` in hexadecimal, computed meanwhile on
+/// another thread: for a large model it takes as long as uncompressing, where the processor has
+/// no instructions for it. KataGo computes it first, in `FileUtils::loadFileIntoString`.
+fn with_sha256<T>(bytes: &[u8], work: impl FnOnce() -> T) -> (T, String) {
+    let hash = || {
+        sha2::Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    };
+    std::thread::scope(|scope| {
+        let hashing = std::thread::Builder::new()
+            .name("kosumi-engine-model-hash".to_owned())
+            .spawn_scoped(scope, hash);
+        let done = work();
+        // Without the thread, or if it failed, the hash is computed here.
+        let sha256 = hashing.ok().and_then(|h| h.join().ok());
+        (done, sha256.unwrap_or_else(hash))
+    })
 }
 
 /// The value multipliers of model versions 13 and later.

@@ -1,4 +1,4 @@
-//! The transformer layers of KataGo 1.18.1's CUDA backend (`cpp/neuralnet/cudaandrocmbackend.inc`,
+//! The transformer layers of KataGo 1.19.0's CUDA backend (`cpp/neuralnet/cudaandrocmbackend.inc`,
 //! the `KATAGO_GPU_CUDA` path built without `KATAGO_CUDA_HAS_SDPA` and
 //! `USE_CUTLASS_FUSED_FFN`): `applySharedInputStridedMatMuls`, `TransformerRMSNormLayer`,
 //! `RMSNormLayer`, `TransformerAttentionBlock` and `TransformerFFNBlock`.
@@ -17,6 +17,7 @@ use crate::nn::compute::transformer::RopeTables;
 use crate::nn::desc::{
     RmsNormLayerDesc, Rope, TransformerAttentionDesc, TransformerFfnDesc, TransformerRmsNormDesc,
 };
+use crate::nn::tensor_limits::MAX_ELEMENTS_INT32_INDEXED;
 
 type Result<T> = std::result::Result<T, BackendError>;
 
@@ -346,6 +347,17 @@ impl TransformerAttentionBlock {
                 nkv * vd
             )));
         }
+        // Refuse at load a shape no kernel can run, rather than at the first evaluation.
+        let mma_runs = use_fp16
+            && h.mma_attention_enabled
+            && hp::flash_attention_mma_supports_shape(nh, nkv, qd, vd);
+        if !mma_runs && !hp::flash_attention_supports_shape(qd, vd) {
+            let precision = if use_fp16 { "" } else { " in FP32" };
+            return Err(err(format!(
+                "{}: CUDA backend has no attention kernel for query and value head dims {qd} and {vd}{precision}",
+                desc.name
+            )));
+        }
         let in_channels = desc.q_proj.in_channels;
         let same_qkv_shapes = desc.q_proj.in_channels == desc.k_proj.in_channels
             && desc.q_proj.in_channels == desc.v_proj.in_channels
@@ -514,7 +526,7 @@ impl TransformerAttentionBlock {
 
         self.apply_rope(h, batch_size, (q_ptr, k_ptr), (q_stride, kv_stride))?;
 
-        // Scaled dot-product attention: the tensor-core mma flash kernel (fp16, sm_80+), else
+        // Scaled dot-product attention: the tensor-core mma flash kernel (fp16, sm_75+), else
         // the scalar online-softmax kernel. attnOut is [batchSize*seqLen, numHeads*vHeadDim].
         let attn_out = scratch.take(scratch.get_buf_size_xy(self.num_heads * self.v_head_dim))?;
         let args = AttentionArgs {
@@ -532,7 +544,7 @@ impl TransformerAttentionBlock {
         };
         let used_mma = fp16
             && h.mma_attention_enabled
-            && hp::flash_attention_mma(k, s, args, q_stride, kv_stride)?;
+            && hp::flash_attention_mma(k, s, args, q_stride, kv_stride, h.mma_accumulation)?;
         if !used_mma {
             // The fallback assumes the packed layout; the combined one was chosen only for
             // shapes the mma kernel takes, so only a launch limit gets here.
@@ -721,9 +733,12 @@ impl TransformerFfnBlock {
         }
 
         // linear1 and the gate in one strided-batched GEMM over the shared input, then SwiGLU.
-        let ffn_buf = scratch.take(scratch.get_buf_size_xy(2 * self.ffn_channels))?;
-        let gate_ptr = ffn_buf.buf() + scratch.get_buf_size_xy(self.ffn_channels) as u64;
-        let stride = scratch.get_buf_size_xy(self.ffn_channels) / elt_bytes(fp16);
+        // The gate starts at a 16-byte boundary: the fp16 SwiGLU kernel reads pairs of halves.
+        let half_bytes = scratch.get_buf_size_xy(self.ffn_channels);
+        let gate_offset = half_bytes.next_multiple_of(16);
+        let ffn_buf = scratch.take(gate_offset + half_bytes)?;
+        let gate_ptr = ffn_buf.buf() + gate_offset as u64;
+        let stride = gate_offset / elt_bytes(fp16);
         apply_shared_input_strided_mat_muls(
             h,
             fp16,
@@ -736,7 +751,7 @@ impl TransformerFfnBlock {
             2,
         )?;
         let total = i64::from(self.ffn_channels) * i64::from(mat_batch);
-        if total >= i64::from(i32::MAX) {
+        if total > MAX_ELEMENTS_INT32_INDEXED {
             return Err(err(
                 "CUDA SwiGLU element count exceeds the 32-bit index limit used by the kernel",
             ));

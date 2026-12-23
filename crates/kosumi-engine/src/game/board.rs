@@ -1,6 +1,6 @@
 //! The Go board: stones, chains, captures, simple ko, ladders and pass-alive area.
 //!
-//! KataGo 1.18.1 `cpp/game/board.h` and `board.cpp`. The data layout (a padded array with
+//! KataGo 1.19.0 `cpp/game/board.h` and `board.cpp`. The data layout (a padded array with
 //! walls, chains as circular linked lists with a head) is kept the same as KataGo's, because
 //! the order of the lists decides the order of moves in the ladder search, whose node budget
 //! makes the result depend on that order.
@@ -124,6 +124,62 @@ impl PartialEq<Player> for Color {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct Loc(pub u16);
 
+/// The on-board locations of a board, row by row from the top: [`Board::locs`].
+///
+/// Steps along a row and over the wall between rows, without a multiplication or a range check
+/// for each location: loops over the board run for every position searched.
+#[derive(Debug, Clone)]
+pub struct Locs {
+    /// The next location to give.
+    next: u16,
+    /// One past the last location of the row `next` is in.
+    row_end: u16,
+    /// One past the last location of the last row.
+    board_end: u16,
+    /// From a location to the one below it: the row's length and its wall.
+    stride: u16,
+}
+
+impl Locs {
+    fn new(x_size: usize, y_size: usize) -> Self {
+        if x_size == 0 || y_size == 0 {
+            return Self {
+                next: 0,
+                row_end: 0,
+                board_end: 0,
+                stride: 0,
+            };
+        }
+        let first = Loc::new(0, 0, x_size).0;
+        let last = Loc::new(x_size - 1, y_size - 1, x_size).0;
+        Self {
+            next: first,
+            row_end: Loc::new(x_size - 1, 0, x_size).0 + 1,
+            board_end: last + 1,
+            stride: first - 1,
+        }
+    }
+}
+
+impl Iterator for Locs {
+    type Item = Loc;
+
+    #[inline]
+    fn next(&mut self) -> Option<Loc> {
+        if self.next == self.row_end {
+            if self.row_end == self.board_end {
+                return None;
+            }
+            // Over the wall to the start of the next row.
+            self.next += 1;
+            self.row_end += self.stride;
+        }
+        let loc = Loc(self.next);
+        self.next += 1;
+        Some(loc)
+    }
+}
+
 impl Loc {
     /// No location. KataGo `Board::NULL_LOC`.
     pub const NULL: Self = Self(0);
@@ -190,7 +246,7 @@ pub struct Zobrist {
 }
 
 impl Zobrist {
-    /// KataGo 1.18.1 `Board::initHash`.
+    /// KataGo 1.19.0 `Board::initHash`.
     fn new() -> Self {
         let mut rand = Rand::from_seed("Board::initHash()");
         let next = |rand: &mut Rand| {
@@ -302,6 +358,33 @@ pub struct Board {
     adj_offsets: [i16; 8],
 }
 
+/// The levels of a ladder search given room at first: most ladders are read out within them, and
+/// a longer one takes more room as it goes.
+const LADDER_LEVELS_AT_FIRST: usize = 64;
+
+/// One level of [`Board::search_is_ladder_captured`]: its list of moves in the shared buffer, and
+/// the move tried. KataGo's `moveListStarts`, `moveListLens`, `moveListCur` and `records`.
+#[derive(Debug, Clone, Copy)]
+struct LadderLevel {
+    start: usize,
+    len: usize,
+    /// The index of the move tried, -1 when the list has not been generated.
+    cur: isize,
+    record: MoveRecord,
+}
+
+impl LadderLevel {
+    /// A level just entered, whose list will start at `start`.
+    fn at(start: usize) -> Self {
+        Self {
+            start,
+            len: 0,
+            cur: -1,
+            record: MoveRecord::default(),
+        }
+    }
+}
+
 impl std::fmt::Debug for Board {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
@@ -407,9 +490,8 @@ impl Board {
     }
 
     /// All on-board locations in KataGo's order (row by row from the top).
-    pub fn locs(&self) -> impl Iterator<Item = Loc> + use<> {
-        let (xs, ys) = (self.x_size, self.y_size);
-        (0..ys).flat_map(move |y| (0..xs).map(move |x| Loc::new(x, y, xs)))
+    pub fn locs(&self) -> Locs {
+        Locs::new(self.x_size, self.y_size)
     }
 
     fn head(&self, loc: Loc) -> Loc {
@@ -1058,7 +1140,9 @@ impl Board {
 
         let mut num_captured = 0;
         let mut possible_ko_loc = Loc::NULL;
-        let mut opp_heads_seen: Vec<Loc> = Vec::with_capacity(4);
+        // Of the four points around, without a list on the heap, as every move played comes here.
+        let mut opp_heads_seen = [Loc::NULL; 4];
+        let mut num_opp_heads_seen = 0;
         for adj in self.adj4(loc) {
             let c = self.color(adj);
             if c == pla {
@@ -1069,11 +1153,12 @@ impl Board {
                 self.merge_chains(adj, loc);
             } else if c == opp {
                 let opp_head = self.head(adj);
-                if opp_heads_seen.contains(&opp_head) {
+                if opp_heads_seen[..num_opp_heads_seen].contains(&opp_head) {
                     continue;
                 }
                 self.chain_data[opp_head.i()].num_liberties -= 1;
-                opp_heads_seen.push(opp_head);
+                opp_heads_seen[num_opp_heads_seen] = opp_head;
+                num_opp_heads_seen += 1;
                 if self.num_liberties(adj) == 0 {
                     num_captured += self.remove_chain(adj);
                     possible_ko_loc = adj;
@@ -1439,19 +1524,17 @@ impl Board {
         }
 
         let stack_size = (self.x_size * self.y_size * 3 / 2 + 1) as isize;
-        let arr_size = MAX_PLAY_SIZE * 3 / 2 + 1;
-        let mut move_list_starts = vec![0usize; arr_size];
-        let mut move_list_lens = vec![0usize; arr_size];
-        // -1 when the list has not been generated.
-        let mut move_list_cur = vec![0isize; arr_size];
-        let mut records = vec![MoveRecord::default(); arr_size];
+        // Only the levels reached are written, as KataGo leaves its arrays of the deepest search
+        // on the stack without a value: most searches end after a few moves, and there are many
+        // of them for each evaluation.
+        let mut levels: Vec<LadderLevel> = Vec::with_capacity(LADDER_LEVELS_AT_FIRST);
+        levels.push(LadderLevel::at(0));
         let mut stack_idx: isize = 0;
         let mut search_node_count = 0;
         if buf.is_empty() {
             buf.resize(64, Loc::NULL);
         }
 
-        move_list_cur[0] = -1;
         let mut return_value = false;
         let mut returned_from_deeper = false;
 
@@ -1460,25 +1543,28 @@ impl Board {
                 self.ko_loc = ko_loc_saved;
                 return return_value;
             }
+            // Before anything that can return up a level, so that it triggers right after the
+            // move that used up the budget, when this level has not moved yet.
+            if search_node_count >= MAX_LADDER_SEARCH_NODE_BUDGET {
+                stack_idx -= 1;
+                while stack_idx >= 0 {
+                    self.undo(levels[stack_idx as usize].record);
+                    stack_idx -= 1;
+                }
+                self.ko_loc = ko_loc_saved;
+                return false;
+            }
+            // Too deep to read out: a failed ladder.
             if stack_idx >= stack_size - 1 {
-                return_value = true;
+                return_value = false;
                 returned_from_deeper = true;
                 stack_idx -= 1;
                 continue;
             }
-            if search_node_count >= MAX_LADDER_SEARCH_NODE_BUDGET {
-                // As in KataGo, the ko point is not restored on this path.
-                stack_idx -= 1;
-                while stack_idx >= 0 {
-                    self.undo(records[stack_idx as usize]);
-                    stack_idx -= 1;
-                }
-                return false;
-            }
             let s = stack_idx as usize;
             let is_defender = defender_first == s.is_multiple_of(2);
 
-            if move_list_cur[s] == -1 {
+            if levels[s].cur == -1 {
                 let libs = self.num_liberties(loc);
                 let early = if !is_defender && libs <= 1 {
                     Some(true)
@@ -1497,13 +1583,24 @@ impl Board {
                     continue;
                 }
 
-                let start = move_list_starts[s];
+                let start = levels[s].start;
                 let mut move_list_len;
                 if is_defender {
                     move_list_len = self.find_liberty_gaining_captures(loc, buf, start, start);
-                    move_list_len += self.find_liberties(loc, buf, start, start + move_list_len);
-                    let (lower, upper) =
-                        self.bound_num_liberties_after_play(buf[start + move_list_len - 1], pla);
+                    let num_libs_added =
+                        self.find_liberties(loc, buf, start, start + move_list_len);
+                    move_list_len += num_libs_added;
+                    // The chain has one liberty. `find_liberties` skips points already in the
+                    // list, so it is the last element unless it is also a capturing move; then
+                    // it is found again in the scratch space past the end of the list.
+                    let lone_liberty = if num_libs_added > 0 {
+                        buf[start + move_list_len - 1]
+                    } else {
+                        let end = start + move_list_len;
+                        self.find_liberties(loc, buf, end, end);
+                        buf[end]
+                    };
+                    let (lower, upper) = self.bound_num_liberties_after_play(lone_liberty, pla);
                     if lower >= 3 {
                         return_value = false;
                         returned_from_deeper = true;
@@ -1559,41 +1656,39 @@ impl Board {
                         }
                     }
                 }
-                move_list_lens[s] = move_list_len;
-                move_list_cur[s] = 0;
+                levels[s].len = move_list_len;
+                levels[s].cur = 0;
             } else {
                 if returned_from_deeper {
-                    self.undo(records[s]);
+                    self.undo(levels[s].record);
                 }
                 if (is_defender && !return_value) || (!is_defender && return_value) {
                     returned_from_deeper = true;
                     stack_idx -= 1;
                     continue;
                 }
-                move_list_cur[s] += 1;
+                levels[s].cur += 1;
             }
 
-            if move_list_cur[s] as usize >= move_list_lens[s] {
+            if levels[s].cur as usize >= levels[s].len {
                 return_value = is_defender;
                 returned_from_deeper = true;
                 stack_idx -= 1;
                 continue;
             }
 
-            let mv = buf[move_list_starts[s] + move_list_cur[s] as usize];
+            let mv = buf[levels[s].start + levels[s].cur as usize];
             let p = if is_defender { pla } else { opp };
             if !self.is_legal(mv, p, false) {
                 return_value = is_defender;
                 returned_from_deeper = false;
                 continue;
             }
-            records[s] = self.play_move_recorded(mv, p);
+            levels[s].record = self.play_move_recorded(mv, p);
             search_node_count += 1;
             stack_idx += 1;
-            let n = stack_idx as usize;
-            move_list_cur[n] = -1;
-            move_list_starts[n] = move_list_starts[n - 1] + move_list_lens[n - 1];
-            move_list_lens[n] = 0;
+            levels.truncate(s + 1);
+            levels.push(LadderLevel::at(levels[s].start + levels[s].len));
         }
     }
 
@@ -2021,6 +2116,15 @@ impl Board {
             match c {
                 Color::Black | Color::White => {
                     hash ^= z.board[i][c.index()];
+                    if self
+                        .adj4(loc)
+                        .into_iter()
+                        .any(|a| self.color(a) == c && self.head(a) != self.head(loc))
+                    {
+                        return Err(
+                            "Adjacent stones of the same color are in different chains".into()
+                        );
+                    }
                     if checked[i] {
                         continue;
                     }
@@ -2063,6 +2167,9 @@ impl Board {
         if hash != self.pos_hash {
             return Err("Pos hash does not match expected".into());
         }
+        if self.ko_loc != Loc::NULL && self.color(self.ko_loc) != Color::Empty {
+            return Err("Simple ko loc is not empty".into());
+        }
         if self.ko_loc != Loc::NULL && self.num_immediate_liberties(self.ko_loc) != 0 {
             return Err("Simple ko loc has immediate liberties".into());
         }
@@ -2073,6 +2180,18 @@ impl Board {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every on-board location once, row by row, on square and oblong boards.
+    #[test]
+    fn locs_are_the_board_row_by_row() {
+        for (xs, ys) in [(19, 19), (9, 9), (2, 2), (13, 7), (7, 13), (19, 2), (2, 19)] {
+            let board = Board::new(xs, ys).unwrap();
+            let expected: Vec<Loc> = (0..ys)
+                .flat_map(|y| (0..xs).map(move |x| Loc::new(x, y, xs)))
+                .collect();
+            assert_eq!(board.locs().collect::<Vec<_>>(), expected, "{xs}x{ys}");
+        }
+    }
 
     fn loc(x: usize, y: usize) -> Loc {
         Loc::new(x, y, 9)
@@ -2116,5 +2235,121 @@ mod tests {
         b.check_consistency().unwrap();
         assert_eq!(b.pos_hash(), before.pos_hash());
         assert_eq!(b.colors(), before.colors());
+    }
+
+    /// Rows of `x`, `o` and `.`, as KataGo's `Board::parseBoard` reads them.
+    fn parse_rows(rows: &[&str]) -> Board {
+        let mut b = Board::new(rows[0].len(), rows.len()).unwrap();
+        for (y, row) in rows.iter().enumerate() {
+            for (x, c) in row.chars().enumerate() {
+                let color = match c {
+                    'x' => Color::Black,
+                    'o' => Color::White,
+                    _ => continue,
+                };
+                assert!(b.set_stone(Loc::new(x, y, rows[0].len()), color));
+            }
+        }
+        b
+    }
+
+    /// `1` for stones whose chain `captured` says is caught, `0` for the others.
+    fn ladder_map(board: &Board, mut captured: impl FnMut(&mut Board, Loc) -> bool) -> Vec<String> {
+        let mut searched = board.clone();
+        let rows = (0..board.y_size())
+            .map(|y| {
+                (0..board.x_size())
+                    .map(|x| {
+                        let l = Loc::new(x, y, board.x_size());
+                        match board.color(l) {
+                            Color::Empty | Color::Wall => '.',
+                            Color::Black | Color::White if captured(&mut searched, l) => '1',
+                            Color::Black | Color::White => '0',
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        searched.check_consistency().unwrap();
+        assert_eq!(searched.pos_hash(), board.pos_hash());
+        rows
+    }
+
+    /// KataGo 1.19.0 `cpp/tests/testboardbasic.cpp`
+    /// "Ladders 1 Lib, lone liberty is also a capture".
+    #[test]
+    fn ladder_defender_whose_lone_liberty_captures() {
+        let board = parse_rows(&[
+            "oxooxx...",
+            "...xo....",
+            "..xo.....",
+            "...x.....",
+            ".........",
+            ".........",
+            ".........",
+            ".........",
+            ".........",
+        ]);
+        let mut buf = Vec::new();
+        assert_eq!(
+            ladder_map(&board, |b, l| b
+                .search_is_ladder_captured(l, true, &mut buf)),
+            [
+                "001100...",
+                "...00....",
+                "..00.....",
+                "...0.....",
+                ".........",
+                ".........",
+                ".........",
+                ".........",
+                ".........",
+            ]
+        );
+    }
+
+    /// KataGo 1.19.0 `cpp/tests/testboardbasic.cpp`
+    /// "Ladders 2 Libs, lone liberty is also a capture deeper in the search".
+    #[test]
+    fn ladder_defender_whose_lone_liberty_captures_deeper() {
+        let board = parse_rows(&[
+            "xo..x.o..",
+            "......x.x",
+            ".....x...",
+            "..xx.x.oo",
+            ".xoxxoo..",
+            "o.o....o.",
+            "..x......",
+            "o.x...o..",
+            "oxo......",
+        ]);
+        let (mut buf, mut working) = (Vec::new(), Vec::new());
+        assert_eq!(
+            ladder_map(&board, |b, l| b
+                .search_is_ladder_captured_attacker_first_2_libs(
+                    l,
+                    &mut buf,
+                    &mut working
+                )),
+            [
+                "01..0.1..",
+                "......0.0",
+                ".....0...",
+                "..00.0.00",
+                ".010000..",
+                "0.1....0.",
+                "..0......",
+                "1.0...0..",
+                "100......",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_simple_ko_point_must_be_empty() {
+        let mut b = parse_rows(&["xx...", "x....", ".....", ".....", "....."]);
+        b.check_consistency().unwrap();
+        b.ko_loc = Loc::new(0, 0, 5);
+        assert!(b.check_consistency().is_err());
     }
 }

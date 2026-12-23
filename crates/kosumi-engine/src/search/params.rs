@@ -14,6 +14,10 @@ const DEFAULT_ANALYSIS_WIDE_ROOT_NOISE: f64 = 0.04;
 /// The analysis engine's default `ignorePreRootHistory`. KataGo
 /// `Setup::DEFAULT_ANALYSIS_IGNORE_PRE_ROOT_HISTORY`.
 const DEFAULT_ANALYSIS_IGNORE_PRE_ROOT_HISTORY: bool = true;
+/// The largest `visitCapContempt`. KataGo 1.19.0 `Setup::loadParams`.
+const MAX_VISIT_CAP_CONTEMPT: i64 = 1 << 50;
+/// KataGo's message for a `visitCapContempt` it does not take.
+pub(super) const INVALID_VISIT_CAP: &str = "visitCapContempt must be 0 or at least 2";
 
 /// A config value that could not be used, with KataGo's message.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -190,6 +194,12 @@ pub struct SearchParams {
     pub playout_doubling_advantage: f64,
     /// `playoutDoublingAdvantagePla`.
     pub playout_doubling_advantage_pla: Option<Player>,
+    /// `visitCapContempt`: one player is modeled as searching with only this many visits per
+    /// node. 0 for no cap.
+    pub visit_cap_contempt: i64,
+    /// `visitCapContemptPla`: the player capped; `None` for the opponent of the player
+    /// searched for.
+    pub visit_cap_contempt_pla: Option<Player>,
     /// `avoidRepeatedPatternUtility`.
     pub avoid_repeated_pattern_utility: f64,
     /// `nnPolicyTemperature`.
@@ -338,6 +348,8 @@ impl Default for SearchParams {
             avoid_myt_dagger_hack_pla: None,
             playout_doubling_advantage: 0.0,
             playout_doubling_advantage_pla: None,
+            visit_cap_contempt: 0,
+            visit_cap_contempt_pla: None,
             avoid_repeated_pattern_utility: 0.0,
             nn_policy_temperature: 1.0,
             anti_mirror: false,
@@ -389,7 +401,7 @@ impl SearchParams {
     pub fn load_for_analysis(cfg: &Config, has_human_model: bool) -> Result<Self, ParamsError> {
         if cfg.contains("numBots") && cfg.get_int("numBots", 1, 4096)? != 1 {
             return Err(ParamsError(
-                "The config for this command cannot have numBots > 0".to_owned(),
+                "The config for this command cannot have numBots > 1".to_owned(),
             ));
         }
         let r = Reader {
@@ -406,6 +418,12 @@ impl SearchParams {
             p.conservative_pass = true;
         }
         Ok(p)
+    }
+
+    /// Whether `visitCapContempt` is 0 or at least 2: a node with 1 visit has no child visits
+    /// to take a distribution from.
+    pub(super) fn visit_cap_is_valid(&self) -> bool {
+        self.visit_cap_contempt == 0 || self.visit_cap_contempt >= 2
     }
 
     /// Fails if an override changes a parameter that is fixed once the engine starts. KataGo
@@ -568,12 +586,10 @@ impl Reader<'_> {
         p.fpu_reduction_max = r.f64("fpuReductionMax", 0.0, 2.0, 0.2)?;
         p.fpu_loss_prop = r.f64("fpuLossProp", 0.0, 1.0, 0.0)?;
         p.fpu_parent_weight_by_visited_policy = r.bool("fpuParentWeightByVisitedPolicy", true)?;
-        if p.fpu_parent_weight_by_visited_policy {
-            p.fpu_parent_weight_by_visited_policy_pow =
-                r.f64("fpuParentWeightByVisitedPolicyPow", 0.0, 5.0, 2.0)?;
-        } else {
-            p.fpu_parent_weight = r.f64("fpuParentWeight", 0.0, 1.0, 0.0)?;
-        }
+        // The search uses one of these, but both are read, as either may be set (KataGo 1.19.0).
+        p.fpu_parent_weight_by_visited_policy_pow =
+            r.f64("fpuParentWeightByVisitedPolicyPow", 0.0, 5.0, 2.0)?;
+        p.fpu_parent_weight = r.f64("fpuParentWeight", 0.0, 1.0, 0.0)?;
         p.policy_optimism = r.f64("policyOptimism", 0.0, 1.0, 1.0)?;
         p.value_weight_exponent = r.f64("valueWeightExponent", 0.0, 1.0, 0.25)?;
         p.use_noise_pruning = r.bool("useNoisePruning", true)?;
@@ -650,6 +666,11 @@ impl Reader<'_> {
         p.enable_more_passing_hacks = r.bool("enableMorePassingHacks", true)?;
         p.playout_doubling_advantage = r.f64("playoutDoublingAdvantage", -3.0, 3.0, 0.0)?;
         p.playout_doubling_advantage_pla = r.player("playoutDoublingAdvantagePla")?;
+        p.visit_cap_contempt = r.int64("visitCapContempt", 0, MAX_VISIT_CAP_CONTEMPT, 0)?;
+        if !p.visit_cap_is_valid() {
+            return Err(ParamsError(INVALID_VISIT_CAP.to_owned()));
+        }
+        p.visit_cap_contempt_pla = r.player("visitCapContemptPla")?;
         p.avoid_repeated_pattern_utility = r.f64("avoidRepeatedPatternUtility", -3.0, 3.0, 0.0)?;
         p.nn_policy_temperature = r.f32("nnPolicyTemperature", 0.01, 5.0, 1.0)?;
         p.anti_mirror = r.bool("antiMirror", false)?;
@@ -759,6 +780,21 @@ mod tests {
     }
 
     #[test]
+    fn both_weights_of_the_parent_are_read() {
+        for by_visited in ["true", "false"] {
+            let p = load(
+                &format!(
+                    "numSearchThreads = 1\nfpuParentWeightByVisitedPolicy = {by_visited}\nfpuParentWeightByVisitedPolicyPow = 3\nfpuParentWeight = 0.5\n"
+                ),
+                false,
+            )
+            .unwrap();
+            assert!((p.fpu_parent_weight_by_visited_policy_pow - 3.0).abs() < 1e-15);
+            assert!((p.fpu_parent_weight - 0.5).abs() < 1e-15);
+        }
+    }
+
+    #[test]
     fn errors_use_katago_messages() {
         let e = load("", false).unwrap_err();
         assert!(
@@ -785,8 +821,30 @@ mod tests {
             e.0,
             "Could not parse player in field playoutDoublingAdvantagePla, should be BLACK or WHITE"
         );
+        let e = load("numSearchThreads = 1\nvisitCapContempt = 1\n", false).unwrap_err();
+        assert_eq!(e.0, "visitCapContempt must be 0 or at least 2");
+        let e = load("numSearchThreads = 1\nvisitCapContempt = -1\n", false).unwrap_err();
+        assert!(
+            e.0.starts_with("Key 'visitCapContempt' must be in the range 0 to 1125899906842624"),
+            "{e}"
+        );
         let e = load("numSearchThreads = 1\nhumanSLProfile = rank_99k\n", false).unwrap_err();
         assert!(e.0.contains("rank_99k"), "{e}");
+    }
+
+    #[test]
+    fn visit_cap_is_read() {
+        let p = load("numSearchThreads = 1\n", false).unwrap();
+        assert_eq!((p.visit_cap_contempt, p.visit_cap_contempt_pla), (0, None));
+        let p = load(
+            "numSearchThreads = 1\nvisitCapContempt = 2\nvisitCapContemptPla = W\n",
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            (p.visit_cap_contempt, p.visit_cap_contempt_pla),
+            (2, Some(Player::White))
+        );
     }
 
     #[test]

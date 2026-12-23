@@ -1,23 +1,28 @@
 //! Reading an analysis query into requests, one per turn to analyze.
 //!
-//! KataGo 1.18.1 `cpp/command/analysis.cpp` `requestLoop`, from "Defaults" to "Build and enqueue
+//! KataGo 1.19.0 `cpp/command/analysis.cpp` `requestLoop`, from "Defaults" to "Build and enqueue
 //! requests". Field checks run in KataGo's order, so the first bad field gives the same error.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use serde_json::{Map, Value};
 
+use crate::action_fields::FieldError;
 use crate::analysis::{error_for_id, warning_for_id};
 use crate::config::{Config, ConfigError};
+use crate::focus_request;
 use crate::game::board::{Board, Loc, MAX_ARR_SIZE, MAX_LEN, Player};
 use crate::game::history::{BoardHistory, BoardHistoryModes, Move};
 use crate::game::location;
 use crate::game::rules::{MAX_USER_KOMI, MIN_USER_KOMI, Rules, WhiteHandicapBonusRule};
+use crate::json_fields::{int_array, integer_array};
 use crate::json_format::to_katago_json;
+use crate::search::focus::RootFocus;
 use crate::search::params::SearchParams;
 
 /// Query fields KataGo knows. Others get a warning when `warnUnusedFields` is on.
-/// KataGo 1.18.1 `analysis.cpp` `expectedKeys`.
+/// KataGo 1.19.0 `analysis.cpp` `expectedKeys`.
 const EXPECTED_KEYS: &[&str] = &[
     "id",
     "action",
@@ -50,18 +55,22 @@ const EXPECTED_KEYS: &[&str] = &[
     "priority",
     "allowMoves",
     "avoidMoves",
+    "focusMoves",
+    "focusWeights",
+    "focusProb",
+    "targetId",
 ];
 
 const MOVES_FORMAT: &str =
     "Must be an array of pairs of the form: [\"b\" or \"w\", GTP board vertex]";
-const LOCS_FORMAT: &str = "Must be an array of GTP board vertices";
+pub(crate) const LOCS_FORMAT: &str = "Must be an array of GTP board vertices";
 const RULES_FORMAT: &str = "Must specify rules string, such as \"chinese\" or \"tromp-taylor\", or a JSON object with detailed rules parameters.";
 const AVOID_FORMAT: &str = "Must be a list of dicts with subfields 'player', 'moves', 'untilDepth'";
 const UNUSED_FIELD: &str = "Unexpected or unused field, do you have a typo? (set warnUnusedFields=false in the config to disable this warning)";
 /// Largest priority magnitude, KataGo's `0x3FFFffffFFFFffffLL`.
 const MAX_PRIORITY: i64 = 0x3FFF_FFFF_FFFF_FFFF;
 
-/// Config settings that shape how queries are read. KataGo 1.18.1 `analysis.cpp`, near the start
+/// Config settings that shape how queries are read. KataGo 1.19.0 `analysis.cpp`, near the start
 /// of `runAnalysis`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct QuerySettings {
@@ -89,7 +98,7 @@ impl QuerySettings {
         };
         Ok(Self {
             analysis_pv_len: if config.contains("analysisPVLen") {
-                config.get_int("analysisPVLen", 1, 100)?
+                config.get_int("analysisPVLen", 1, 1000)?
             } else {
                 15
             },
@@ -104,7 +113,7 @@ impl QuerySettings {
     }
 }
 
-/// One position to analyze. KataGo 1.18.1 `analysis.cpp` `AnalyzeRequest`.
+/// One position to analyze. KataGo 1.19.0 `analysis.cpp` `AnalyzeRequest`.
 ///
 /// Search settings given in the query are kept as given and applied to the search parameters
 /// when the request is searched.
@@ -141,6 +150,8 @@ pub(crate) struct AnalyzeRequest {
     pub(crate) avoid_move_until_by_loc_black: Vec<i32>,
     /// The same for white.
     pub(crate) avoid_move_until_by_loc_white: Vec<i32>,
+    /// The moves to focus on, which `set_focus` may change while the request is open.
+    pub(crate) focus: Arc<RootFocus>,
 }
 
 /// The query fields that are the same for every turn.
@@ -158,6 +169,8 @@ struct Base {
     priority: i64,
     avoid_black: Vec<i32>,
     avoid_white: Vec<i32>,
+    focus_moves: Vec<(Loc, f64)>,
+    focus_prob: f64,
 }
 
 /// Reads fields of one JSON object and reports the first bad one, as KataGo's `parseInteger`,
@@ -179,6 +192,10 @@ impl<F: FnMut(Value)> Reader<'_, F> {
     fn fail<T>(&mut self, field: &str, message: &str) -> Read<T> {
         (self.respond)(error_for_id(self.id, field, message));
         Err(Reported)
+    }
+
+    fn fail_at<T>(&mut self, (field, message): FieldError) -> Read<T> {
+        self.fail(&field, &message)
     }
 
     /// KataGo `parseInteger`: a JSON integer from `min` to `max`.
@@ -232,20 +249,11 @@ impl<F: FnMut(Value)> Reader<'_, F> {
     }
 
     /// KataGo `Location::tryOfString` with the checks of `parseBoardLocs`.
-    ///
-    /// Unlike KataGo, a non-pass location off the board is refused here; KataGo goes on with
-    /// an index outside the board (`DIFFERENCES.md`).
     fn location(&mut self, field: &str, s: &str, allow_pass: bool) -> Read<Loc> {
-        let loc = location::parse(s, self.x_size, self.y_size).filter(|&loc| {
-            if loc == Loc::PASS {
-                allow_pass
-            } else {
-                on_board(loc, self.x_size, self.y_size)
-            }
-        });
-        match loc {
+        let loc = location::parse(s, self.x_size, self.y_size);
+        match loc.filter(|&loc| allow_pass || loc != Loc::PASS) {
             Some(loc) => Ok(loc),
-            None => self.fail(field, &format!("Could not parse board location: {s}")),
+            None => self.fail(field, &bad_location(s)),
         }
     }
 
@@ -298,10 +306,9 @@ impl<F: FnMut(Value)> Reader<'_, F> {
     }
 }
 
-/// Whether `loc` is a point of an `x_size` by `y_size` board.
-fn on_board(loc: Loc, x_size: usize, y_size: usize) -> bool {
-    let (x, y) = (loc.x(x_size), loc.y(x_size));
-    loc.i() < MAX_ARR_SIZE && x >= 0 && y >= 0 && (x as usize) < x_size && (y as usize) < y_size
+/// KataGo's error text for a location it cannot read.
+pub(crate) fn bad_location(s: &str) -> String {
+    format!("Could not parse board location: {s}")
 }
 
 /// A JSON integer as nlohmann::json `is_number_integer` and `get<int64_t>` see it. An unsigned
@@ -309,27 +316,6 @@ fn on_board(loc: Loc, x_size: usize, y_size: usize) -> bool {
 fn json_integer(v: &Value) -> Option<i64> {
     let n = v.as_number()?;
     n.as_i64().or_else(|| n.as_u64().map(|u| u as i64))
-}
-
-/// An array as nlohmann::json `get<vector<int64_t>>` reads it: numbers and booleans, each
-/// converted with a C++ cast.
-pub(crate) fn json_int64_array(v: &Value) -> Option<Vec<i64>> {
-    v.as_array()?
-        .iter()
-        .map(|item| match item {
-            Value::Number(n) => n
-                .as_i64()
-                .or_else(|| n.as_u64().map(|u| u as i64))
-                .or_else(|| n.as_f64().map(|f| f as i64)),
-            Value::Bool(b) => Some(i64::from(*b)),
-            _ => None,
-        })
-        .collect()
-}
-
-/// An array as nlohmann::json `get<vector<int>>` reads it.
-fn json_int_array(v: &Value) -> Option<Vec<i32>> {
-    json_int64_array(v).map(|xs| xs.into_iter().map(|x| x as i32).collect())
 }
 
 /// The search parameters and perspective of a query after its `overrideSettings`.
@@ -342,7 +328,7 @@ pub(crate) type OverrideCheck<'a> =
 
 /// Reads an analysis query. Sends errors and warnings to `respond` and returns the requests,
 /// or `None` after an error. `check_overrides` applies `overrideSettings` at its place among
-/// the fields, so that its errors come in KataGo's order. KataGo 1.18.1 `analysis.cpp`
+/// the fields, so that its errors come in KataGo's order. KataGo 1.19.0 `analysis.cpp`
 /// `requestLoop`.
 pub(crate) fn parse_query(
     id: &str,
@@ -445,7 +431,7 @@ fn parse_turns<F: FnMut(Value)>(
     let mut should_analyze = vec![false; num_moves + 1];
     let analyze_turns = match input.get("analyzeTurns") {
         Some(v) => {
-            let Some(turns) = json_int_array(v) else {
+            let Some(turns) = int_array(v) else {
                 return r.fail(
                     "analyzeTurns",
                     "Must specify an array of integers indicating turns to analyze",
@@ -470,7 +456,7 @@ fn parse_turns<F: FnMut(Value)>(
 
     let mut priorities = BTreeMap::new();
     if let Some(v) = input.get("priorities") {
-        let Some(values) = json_int64_array(v) else {
+        let Some(values) = integer_array(v) else {
             return r.fail(
                 "priorities",
                 "Must specify an array of integers indicating priorities",
@@ -533,7 +519,7 @@ fn parse_rules<F: FnMut(Value)>(r: &mut Reader<'_, F>, input: &Map<String, Value
     Ok(rules)
 }
 
-/// The fields from `overrideSettings` to `avoidMoves`.
+/// The fields from `overrideSettings` to `focusProb`.
 fn parse_base<F: FnMut(Value)>(
     r: &mut Reader<'_, F>,
     input: &Map<String, Value>,
@@ -553,6 +539,8 @@ fn parse_base<F: FnMut(Value)>(
         priority: 0,
         avoid_black: Vec::new(),
         avoid_white: Vec::new(),
+        focus_moves: Vec::new(),
+        focus_prob: focus_request::DEFAULT_FOCUS_PROB,
     };
 
     if let Some(v) = input.get("overrideSettings") {
@@ -644,7 +632,25 @@ fn parse_base<F: FnMut(Value)>(
         base.priority = r.integer(input, "priority", -MAX_PRIORITY, MAX_PRIORITY, msg)?;
     }
     parse_avoid_moves(r, input, &mut base)?;
+    parse_focus(r, input, &mut base)?;
     Ok(base)
+}
+
+/// `focusMoves`, `focusWeights` and `focusProb`.
+fn parse_focus<F: FnMut(Value)>(
+    r: &mut Reader<'_, F>,
+    input: &Map<String, Value>,
+    base: &mut Base,
+) -> Read<()> {
+    let locs = if input.contains_key("focusMoves") {
+        r.board_locs(input, "focusMoves", true)?
+    } else {
+        Vec::new()
+    };
+    let weights = focus_request::weights(input, locs.len()).or_else(|e| r.fail_at(e))?;
+    base.focus_moves = locs.into_iter().zip(weights).collect();
+    base.focus_prob = focus_request::prob(input).or_else(|e| r.fail_at(e))?;
+    Ok(())
 }
 
 /// `allowMoves` and `avoidMoves`.
@@ -724,7 +730,7 @@ fn parse_avoid_moves<F: FnMut(Value)>(
     Ok(())
 }
 
-/// Replays the moves and makes a request for each turn to analyze. KataGo 1.18.1
+/// Replays the moves and makes a request for each turn to analyze. KataGo 1.19.0
 /// `analysis.cpp`, "Build and enqueue requests".
 #[expect(
     clippy::too_many_arguments,
@@ -769,10 +775,7 @@ fn build_requests<F: FnMut(Value)>(
             break;
         };
         if pla != next_pla {
-            board.clear_simple_ko_loc();
-            let encore_phase = hist.encore_phase;
-            hist.clear(&board, pla, rules, encore_phase);
-            hist.set_assume_multiple_starting_black_moves_are_handicap(assume_handicap);
+            hist.restart_with_player_to_move(&mut board, pla);
         }
         if !hist.make_board_move_tolerant(&mut board, loc, pla, settings.prevent_encore) {
             let loc_text = location::to_string(loc, board.x_size(), board.y_size());
@@ -801,6 +804,9 @@ fn make_request(
         pv_visits,
         no_result,
     ] = base.include;
+    // Each turn has a focus of its own, since `set_focus` can choose turns.
+    let focus = Arc::new(RootFocus::default());
+    focus.set(&base.focus_moves, base.focus_prob);
     AnalyzeRequest {
         id: id.to_owned(),
         turn_number,
@@ -826,5 +832,22 @@ fn make_request(
         priority,
         avoid_move_until_by_loc_black: base.avoid_black.clone(),
         avoid_move_until_by_loc_white: base.avoid_white.clone(),
+        focus,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_pv_length_setting_goes_as_far_as_the_querys() {
+        let read = |n: i32| {
+            let config = Config::parse_str(&format!("analysisPVLen = {n}")).unwrap();
+            QuerySettings::from_config(&config, 8).map(|s| s.analysis_pv_len)
+        };
+        assert_eq!(read(1000).unwrap(), 1000);
+        assert!(read(1001).is_err());
+        assert!(read(0).is_err());
     }
 }

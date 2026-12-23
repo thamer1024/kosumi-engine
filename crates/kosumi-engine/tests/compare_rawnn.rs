@@ -1,4 +1,4 @@
-//! Compares one evaluation of the b10c128 model and the human model with KataGo 1.18.1's GTP
+//! Compares one evaluation of the b10c128 model and the human model with KataGo 1.19.0's GTP
 //! `kata-raw-nn` and `kata-raw-human-nn` (Eigen backend, net size 19), saved by `tools/capture-rawnn.py` for the positions of
 //! `tests/data/rawnn/positions.txt`.
 //!
@@ -202,8 +202,9 @@ fn tensorrt_matches_kata_raw_nn() {
 /// The three models on Metal (`metal` feature, an Apple GPU). `MF_ENGINE=on` runs Metal Fused,
 /// which keeps activations in fp16 as TensorRT's fp16 does, so the slack is TensorRT fp16's
 /// until it is measured on a Mac; `MF_ENGINE=off` runs KataGo's MPSGraph net, in f32. Without
-/// it, the first evaluations pick the faster. `MF_KERNELS=simdgroup` checks Metal Fused's M1
-/// to M4 kernels on an M5.
+/// it, the GPU and the net pick one. `MF_ENGINE=ane` runs the Neural Engine through Core ML
+/// where `KOSUMI_COREML_DIR` has the model compiled, and KataGo's MPSGraph net where it does not.
+/// `MF_KERNELS=simdgroup` checks Metal Fused's M1 to M4 kernels on an M5.
 #[cfg(all(feature = "metal", target_vendor = "apple"))]
 #[test]
 fn metal_matches_kata_raw_nn() {
@@ -243,6 +244,11 @@ fn metal_matches_kata_raw_nn() {
         match std::env::var("MF_ENGINE").as_deref() {
             Ok("off") => assert!(device.starts_with("MPSGraph"), "{device}"),
             Ok("on") => assert!(device.starts_with("Metal Fused"), "{device}"),
+            Ok("ane") => assert!(
+                device.starts_with("Apple Neural Engine")
+                    || device.contains("no compiled Core ML model"),
+                "{device}"
+            ),
             _ => assert!(!device.contains("not used"), "{device}"),
         }
         let label = format!("{model_file} metal");

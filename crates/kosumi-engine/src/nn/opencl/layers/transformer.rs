@@ -1,4 +1,4 @@
-//! The transformer layers and the RMS norms on OpenCL, KataGo 1.18.1
+//! The transformer layers and the RMS norms on OpenCL, KataGo 1.19.0
 //! `cpp/neuralnet/openclbackend.cpp` from `TransformerRMSNormLayer` to `TransformerFFNBlock`.
 
 use super::{

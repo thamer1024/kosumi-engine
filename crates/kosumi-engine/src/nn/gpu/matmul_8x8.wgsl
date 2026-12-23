@@ -59,14 +59,24 @@ fn main(
                 av = f32(a[a_base + (row0 + ar) * p.a_rs + (k0 + ak) * p.a_cs]);
             }
             ta[ak][ar] = av;
-            // b: 16 k × 64 columns, consecutive threads along the columns.
-            let bk = idx / TILE;
-            let bc = idx % TILE;
-            var bv = 0.0;
-            if (k0 + bk < p.k && col0 + bc < p.n) {
-                bv = f32(b[b_base + (k0 + bk) * p.b_rs + (col0 + bc) * p.b_cs]);
+        }
+        // b: 16 k × 16 vectors of 4 columns, consecutive threads along the columns. Each
+        // thread writes whole vectors: writing one component of a vector in workgroup memory
+        // reads and writes all four on Metal, so threads sharing a vector overwrote each other.
+        for (var e = 0u; e < 4u; e++) {
+            let idx = li + 64u * e;
+            let bk = idx / 16u;
+            let bj = idx % 16u;
+            let bc = col0 + 4u * bj;
+            var bv = vec4<f32>(0.0);
+            if (k0 + bk < p.k) {
+                let row = b_base + (k0 + bk) * p.b_rs;
+                if (bc < p.n) { bv.x = f32(b[row + bc * p.b_cs]); }
+                if (bc + 1u < p.n) { bv.y = f32(b[row + (bc + 1u) * p.b_cs]); }
+                if (bc + 2u < p.n) { bv.z = f32(b[row + (bc + 2u) * p.b_cs]); }
+                if (bc + 3u < p.n) { bv.w = f32(b[row + (bc + 3u) * p.b_cs]); }
             }
-            tb[bk][bc / 4u][bc % 4u] = bv;
+            tb[bk][bj] = bv;
         }
         workgroupBarrier();
         for (var kk = 0u; kk < KSTEP; kk++) {

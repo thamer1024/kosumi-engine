@@ -1,4 +1,4 @@
-//! KataGo 1.18.1 `cpp/neuralnet/opencltuner.cpp`, the tuning: each kernel's settings are
+//! KataGo 1.19.0 `cpp/neuralnet/opencltuner.cpp`, the tuning: each kernel's settings are
 //! timed on the device with random inputs, and the fastest whose results agree with a
 //! reference (computed on the CPU where KataGo does) is kept. The transformer layers' tuning
 //! is not ported, as those layers are not (DIFFERENCES.md).
@@ -29,7 +29,7 @@ use super::helpers::{
 use super::kernels::{self as k, FP16_COMPUTE_DEFINE, FP16_STORAGE_DEFINE};
 use super::tune_params::{HGemmWmmaNchwParams, OpenCLTuneParams, XGemmParams};
 use crate::core::rand::Rand;
-use crate::nn::backend::BackendError;
+use crate::nn::backend::{BackendError, LogSink};
 
 /// KataGo `OpenCLTuner::DEFAULT_BATCH_SIZE`.
 pub(crate) const DEFAULT_BATCH_SIZE: i32 = 4;
@@ -3266,16 +3266,18 @@ fn dummy_thread_loop(
     gpu_idx_for_tuning: i32,
     initialized_or_dead: mpsc::Sender<()>,
     should_stop: &AtomicBool,
+    log: &LogSink,
 ) {
     if let Err(message) = dummy_thread_body(
         all_device_infos,
         gpu_idx_for_tuning,
         initialized_or_dead,
         should_stop,
+        log,
     ) {
         // If we can't compile the kernel for the dummy thread, then just quit.
-        crate::messages::note("WARNING: Dummy thread to load the GPU while tuning failed");
-        crate::messages::note(message);
+        log("WARNING: Dummy thread to load the GPU while tuning failed");
+        log(&message);
     }
 }
 
@@ -3284,12 +3286,13 @@ fn dummy_thread_body(
     gpu_idx_for_tuning: i32,
     initialized_or_dead: mpsc::Sender<()>,
     should_stop: &AtomicBool,
+    log: &LogSink,
 ) -> Result<(), String> {
     let enable_profiling = false;
     let devices_context = DevicesContext::new(
         all_device_infos,
         &[gpu_idx_for_tuning],
-        &mut |line| crate::messages::note(line),
+        &mut |line| log(&line),
         enable_profiling,
     )
     .map_err(|e| e.0)?;
@@ -3457,13 +3460,15 @@ pub(crate) struct TuneRequest<'a> {
 }
 
 /// KataGo `OpenCLTuner::tune`: the tuned config, starting from `initial_config`, with the
-/// device's queue in `devices_context`, which must have profiling enabled.
+/// device's queue in `devices_context`, which must have profiling enabled. Its progress goes to
+/// `out`, and what the thread beside it logs to `log`.
 pub(crate) fn tune(
     initial_config: &Params,
     all_device_infos: &[DeviceInfo],
     devices_context: &DevicesContext,
     req: &TuneRequest,
     out: &mut dyn Write,
+    log: &LogSink,
 ) -> Result<Params, BackendError> {
     let device = devices_context.find_gpu_exn(req.gpu_idx)?;
     let devices = [device.info.device_id];
@@ -3494,21 +3499,27 @@ pub(crate) fn tune(
         let gpu_idx = device.info.gpu_idx;
         let stop = &should_stop;
         let dummy = scope.spawn(move || {
-            dummy_thread_loop(all_device_infos, gpu_idx, initialized_or_dead, stop);
+            dummy_thread_loop(all_device_infos, gpu_idx, initialized_or_dead, stop, log);
         });
         // Either the kernels are ready, or the thread failed and dropped its sender.
         let _ = wait_initialized.recv();
-        let result = tune_all(
-            initial_config,
-            &env,
-            req,
-            device.info.supports_fp16_compute,
-            out,
-        );
-        should_stop.store(true, Ordering::Relaxed);
+        // Stops the thread however the tuning ends, so that the scope does not wait for ever.
+        let stopper = StopOnDrop(&should_stop);
+        let result = tune_all(initial_config, &env, req, &device.info, out);
+        drop(stopper);
+        // Joined here so that a panic of the dummy thread does not spoil the tuning.
         let _ = dummy.join();
         result
     })
+}
+
+/// Tells the dummy thread to stop when dropped. KataGo 1.19.0 `DummyThreadStopper`.
+struct StopOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
 }
 
 /// The body of KataGo `OpenCLTuner::tune`, while the dummy thread runs.
@@ -3516,7 +3527,7 @@ fn tune_all(
     initial_config: &Params,
     env: &Env,
     req: &TuneRequest,
-    supports_fp16_compute: bool,
+    device: &DeviceInfo,
     out: &mut dyn Write,
 ) -> Result<Params, BackendError> {
     let mut untuned_config = Params::default();
@@ -3557,7 +3568,7 @@ fn tune_all(
         env,
         out,
         req.test_fp16,
-        supports_fp16_compute,
+        device,
         best_xgemm_direct_kernels_per_second,
     )?;
 
@@ -3615,6 +3626,13 @@ const FP16_REQUIRED_SPEEDUP: f64 = 1.2;
 /// indicates. KataGo `FP16_TENSORCORE_REQUIRED_SPEEDUP`.
 const FP16_TENSORCORE_REQUIRED_SPEEDUP: f64 = 0.9;
 
+/// Whether to tune the tensor core kernels, which are NVIDIA PTX inline assembly: no other
+/// vendor's compiler can build them, and some crash the whole process on them instead of
+/// reporting a build failure. KataGo 1.19.0 `shouldTestFP16TensorCores`.
+fn should_test_fp16_tensor_cores(mode: Enabled, is_nvidia: bool) -> bool {
+    mode.unwrap_or(is_nvidia)
+}
+
 /// The part of KataGo `OpenCLTuner::tune` that tunes `xGemm` and decides whether to use FP16:
 /// storage, compute and tensor cores.
 fn tune_fp16(
@@ -3623,7 +3641,7 @@ fn tune_fp16(
     env: &Env,
     out: &mut dyn Write,
     modes: TestFp16Modes,
-    supports_fp16_compute: bool,
+    device: &DeviceInfo,
     best_xgemm_direct_kernels_per_second: f64,
 ) -> Result<Params, BackendError> {
     let (best, result) = tune_xgemm(
@@ -3659,9 +3677,13 @@ fn tune_fp16(
     let best_kernels_per_second_fp32_only = best_kernels_per_second;
     let mut found_good_fp16 = false;
 
-    let should_test_fp16_tensor_cores =
-        modes.tensor_cores == Some(true) || (modes.tensor_cores.is_none() && !found_good_fp16);
-    if should_test_fp16_tensor_cores {
+    if modes.tensor_cores.is_none() && !device.is_nvidia {
+        outln!(
+            out,
+            "Skipping FP16 tensor core tuning since this is not an NVIDIA device"
+        );
+    }
+    if should_test_fp16_tensor_cores(modes.tensor_cores, device.is_nvidia) {
         match tune_hgemm_wmma(current_config, untuned_config, env, out)? {
             (None, _) => {
                 outln!(
@@ -3699,8 +3721,9 @@ fn tune_fp16(
                 current_config.should_use_fp16_tensor_cores_for_1x1 = false;
             }
             // If we're using tensor cores normally, AND they're fast enough, then use them for
-            // 1x1 convs. Require 120% speedup for 1x1 to be conservative against the overhead
-            // of the extra pad-copy kernel launch that the NCHW WMMA path needs.
+            // 1x1 convs. Require a 20% speedup to be conservative: this pads every spatial plane,
+            // so all other spatial kernels also run on the padded length, a cost that this
+            // GEMM-only timing does not include.
             (Some(best16), result16)
                 if current_config.should_use_fp16_tensor_cores
                     && best16 / 1.2 >= best_xgemm_direct_kernels_per_second =>
@@ -3720,7 +3743,7 @@ fn tune_fp16(
     }
 
     let should_test_fp16_compute =
-        modes.compute == Some(true) || (modes.compute.is_none() && supports_fp16_compute);
+        modes.compute == Some(true) || (modes.compute.is_none() && device.supports_fp16_compute);
     if should_test_fp16_compute {
         match tune_xgemm(
             current_config,
@@ -3761,6 +3784,7 @@ fn tune_fp16(
                 current_config.should_use_fp16_storage = true;
                 current_config.should_use_fp16_compute = true;
                 current_config.should_use_fp16_tensor_cores = false;
+                current_config.should_use_fp16_tensor_cores_for_1x1 = false;
                 best_kernels_per_second = best16 / FP16_REQUIRED_SPEEDUP;
                 found_good_fp16 = true;
                 outln!(out, "Enabling FP16 compute due to better performance");
@@ -3797,6 +3821,7 @@ fn tune_fp16(
                 current_config.should_use_fp16_storage = true;
                 current_config.should_use_fp16_compute = false;
                 current_config.should_use_fp16_tensor_cores = false;
+                current_config.should_use_fp16_tensor_cores_for_1x1 = false;
                 outln!(out, "Enabling FP16 storage due to better performance");
             }
         }
@@ -3807,6 +3832,25 @@ fn tune_fp16(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_dummy_thread_stops_when_the_tuning_panics() {
+        let stop = AtomicBool::new(false);
+        let tuning = std::panic::AssertUnwindSafe(|| {
+            let _stopper = StopOnDrop(&stop);
+            std::panic::resume_unwind(Box::new("tuning"));
+        });
+        assert!(std::panic::catch_unwind(tuning).is_err());
+        assert!(stop.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn tensor_cores_are_tuned_on_nvidia_devices_or_when_asked() {
+        assert!(should_test_fp16_tensor_cores(None, true));
+        assert!(!should_test_fp16_tensor_cores(None, false));
+        assert!(should_test_fp16_tensor_cores(Some(true), false));
+        assert!(!should_test_fp16_tensor_cores(Some(false), true));
+    }
 
     #[test]
     fn fmt_g_writes_as_cpp_streams() {

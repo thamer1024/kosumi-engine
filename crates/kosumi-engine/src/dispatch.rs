@@ -1,7 +1,7 @@
 //! The queue of analysis requests and the analysis threads that search them.
 //!
-//! KataGo 1.18.1 `cpp/command/analysis.cpp`: `toAnalyzeQueue`, `openRequests`,
-//! `analysisLoop` and `terminateRequest`.
+//! KataGo 1.19.0 `cpp/command/analysis.cpp`: `toAnalyzeQueue`, `openRequests`,
+//! `analysisLoop`, `terminateRequest` and `setRequestFocus`.
 
 use std::collections::{BTreeMap, BinaryHeap};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
@@ -12,9 +12,11 @@ use std::thread::JoinHandle;
 use serde_json::Value;
 
 use crate::analysis::Analyzer;
-use crate::game::board::Player;
+use crate::focus_request::SetFocus;
+use crate::game::board::{Loc, Player};
+use crate::game::location;
 use crate::json_format::to_katago_json;
-use crate::query::AnalyzeRequest;
+use crate::query::{AnalyzeRequest, bad_location};
 use crate::search::params::SearchParams;
 
 /// The request waits in the queue. KataGo `AnalyzeRequest::STATUS_IN_QUEUE`.
@@ -154,6 +156,39 @@ impl Dispatch {
         }
     }
 
+    /// Changes the focus of the open requests that the action names, or of none, with the error
+    /// text, if a move is off the board of one of them. KataGo's `set_focus` action.
+    ///
+    /// A request keeps its focus from its queueing to the end of its search, which reads it at
+    /// every playout from the root, so a request gets the change wherever it is.
+    pub(crate) fn set_focus(&self, action: &SetFocus) -> Result<(), String> {
+        let open = lock(&self.open);
+        // The board size is known only per request, and all must parse before any changes.
+        let mut updates = Vec::new();
+        for request in open.values().map(|j| &j.request) {
+            if request.id != action.target_id
+                || !turn_matches(action.turn_numbers.as_deref(), request.turn_number)
+            {
+                continue;
+            }
+            let (x_size, y_size) = (request.board.x_size(), request.board.y_size());
+            let moves = action
+                .moves
+                .iter()
+                .zip(&action.weights)
+                .map(|(s, &weight)| {
+                    let loc = location::parse(s, x_size, y_size).ok_or_else(|| bad_location(s))?;
+                    Ok((loc, weight))
+                })
+                .collect::<Result<Vec<(Loc, f64)>, String>>()?;
+            updates.push((&request.focus, moves));
+        }
+        for (focus, moves) in updates {
+            focus.set(&moves, action.prob);
+        }
+        Ok(())
+    }
+
     /// Takes the next job, waiting for one; `None` once closed and empty.
     fn pop(&self) -> Option<Arc<Job>> {
         let mut queue = lock(&self.queue);
@@ -176,6 +211,11 @@ impl Dispatch {
         lock(&self.queue).closed = true;
         self.ready.notify_all();
     }
+}
+
+/// Whether an action on these turns, or on every turn if `None`, applies to a turn.
+pub(crate) fn turn_matches(turns: Option<&[i32]>, turn_number: usize) -> bool {
+    turns.is_none_or(|turns| i32::try_from(turn_number).is_ok_and(|turn| turns.contains(&turn)))
 }
 
 /// The answer for a request that was terminated before it had results. KataGo
@@ -221,6 +261,7 @@ fn analysis_loop(
     let stop = &dispatch.stops[thread_idx];
     let status_searching = i32::try_from(thread_idx).expect("at most 16384 threads");
     let mut num_searches_begun = 0;
+    let mut search = analyzer.new_search();
     while let Some(job) = dispatch.pop() {
         let popped = job
             .status
@@ -247,7 +288,8 @@ fn analysis_loop(
                 stop.store(true, Ordering::Release);
             }
             num_searches_begun += 1;
-            let answer = analyzer.analyze(&job, seed, num_searches_begun, stop, &mut |v| {
+            let search = &mut search;
+            let answer = analyzer.analyze(search, &job, seed, num_searches_begun, stop, &mut |v| {
                 // The writer only stops after the analysis threads, so this cannot fail.
                 let _ = tx.send(to_katago_json(&v));
             });
@@ -262,6 +304,8 @@ fn analysis_loop(
                 let _ = tx.send(to_katago_json(&answer));
             }
         }
+        // KataGo: "Free up bot resources in case it's a while before we do more search".
+        search.clear_search();
         lock(&dispatch.open).remove(&job.internal_id);
     }
 }

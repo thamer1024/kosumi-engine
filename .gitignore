@@ -3,7 +3,11 @@
 /logs/
 *.bin.gz
 *.txt.gz
+# The models the app ships, kept in the private repository (THIRD_PARTY_NOTICES.md).
+!/models/katago/*.bin.gz
+!/models/katago/*.txt.gz
 /build/
 /.venv-cuda/
 /.venv-cuda13/
 /.venv-onnx/
+/.claude-work/

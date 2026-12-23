@@ -1,6 +1,6 @@
 //! Reading request lines and producing the response lines that do not need a search.
 //!
-//! KataGo 1.18.1 `cpp/command/analysis.cpp` `requestLoop`.
+//! KataGo 1.19.0 `cpp/command/analysis.cpp` `requestLoop`.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -8,27 +8,28 @@ use std::sync::atomic::AtomicBool;
 
 use serde_json::{Map, Value};
 
+use crate::action_fields::{FieldError, check_typos, target_id, turn_numbers};
 use crate::benchmark::BenchmarkRunner;
 use crate::config::Config;
-use crate::dispatch::{Dispatch, Job};
-use crate::game::board::Player;
+use crate::dispatch::{Dispatch, Job, turn_matches};
+use crate::focus_request::SetFocus;
+use crate::game::board::{Board, MAX_LEN, Player};
+use crate::game::history::{BoardHistory, BoardHistoryModes};
+use crate::game::rules::Rules;
 use crate::nn::eval::NNEvaluator;
 use crate::query::{AnalyzeRequest, OverrideCheck, OverrideParams, QuerySettings, parse_query};
 use crate::search::params::SearchParams;
 use crate::search::searcher::{AnalysisOptions, DuringSearchReports, Search};
 
-/// The KataGo version reported by `query_version`, the same as KataGo 1.18.1
+/// The KataGo version reported by `query_version`, the same as KataGo 1.19.0
 /// (`cpp/main.cpp` `Version::getKataGoVersion`).
-pub const KATAGO_VERSION: &str = "1.18.1";
-/// The git hash reported by `query_version`, the commit of KataGo 1.18.1 that this engine
-/// follows (the value the KataGo 1.18.1 executable reports).
-pub const KATAGO_GIT_HASH: &str = "92ee95c0a4b25fec214da00951ab69e97e207729";
+pub const KATAGO_VERSION: &str = "1.19.0";
+/// The git hash reported by `query_version`, the commit of KataGo 1.19.0 that this engine
+/// follows (the value the KataGo 1.19.0 executable reports).
+pub const KATAGO_GIT_HASH: &str = "c246917335c8537714dcbf5b07a833d1a4552c4f";
 
-/// Error text for a request whose `action` is unknown. KataGo 1.18.1 `analysis.cpp`.
-const UNKNOWN_ACTION: &str = "'action' field must be 'query_version' or 'query_models' or 'clear_cache' or 'terminate' or 'terminate_all'";
-/// Error text for a bad `turnNumbers` of `terminate` and `terminate_all`.
-const BAD_TURN_NUMBERS: &str =
-    "If provided, must be an array of integers indicating turns to terminate";
+/// Error text for a request whose `action` is unknown. KataGo 1.19.0 `analysis.cpp`.
+const UNKNOWN_ACTION: &str = "'action' field must be 'query_version' or 'query_models' or 'clear_cache' or 'terminate' or 'terminate_all' or 'set_focus'";
 /// Error text for an analysis query, until this engine can search.
 const QUERIES_NOT_SUPPORTED: &str = "Analysis queries are not supported yet by this engine";
 
@@ -59,10 +60,17 @@ impl Analyzer {
         warn: &mut dyn FnMut(String),
     ) -> Result<OverrideParams, String> {
         let mut local = self.config.clone();
-        // Ignore any unused keys in the original config.
+        // Ignore unused keys of the original config, but not the overridden ones, so that
+        // overrides of keys only read at startup are reported wherever else they are set.
         local.mark_all_keys_used();
         local.apply_overrides(overrides);
+        for key in overrides.keys() {
+            local.unset_used_key(key);
+        }
         let fail = |e: String| format!("Could not set settings: {e}");
+        local
+            .apply_alias("numSearchThreadsPerAnalysisThread", "numSearchThreads")
+            .map_err(|e| fail(e.to_string()))?;
         let params =
             SearchParams::load_for_analysis(&local, self.has_human_model).map_err(|e| fail(e.0))?;
         let perspective =
@@ -72,9 +80,16 @@ impl Analyzer {
             .map_err(|e| fail(e.0))?;
         let unused = local.unused_keys();
         if !unused.is_empty() {
-            warn(format!("Unknown config params: {}", unused.join(",")));
+            warn(format!(
+                "Unknown config params, or params that cannot be changed per query: {}",
+                unused.join(",")
+            ));
         }
-        if let Some(warning) = self.human_sl_params_warning(&params) {
+        // A profile from the config was already checked at startup.
+        let sets_profile = overrides
+            .get("humanSLProfile")
+            .is_some_and(|v| !v.is_empty());
+        if sets_profile && let Some(warning) = self.human_sl_params_warning(&params) {
             return Err(fail(warning));
         }
         Ok((params, perspective))
@@ -95,18 +110,44 @@ impl Analyzer {
         ))
     }
 
-    /// Searches one job and gives its answer, or `None` if the search was stopped before it
-    /// had results. `bot_seed` and `num_searches_begun` are the analysis thread's
+    /// The search of one analysis thread, kept between its jobs. KataGo `analysis.cpp`'s
+    /// `new AsyncBot(defaultParams, nnEval, humanEval, ...)`, whose `Search` starts on an
+    /// empty board.
+    pub(crate) fn new_search(&self) -> Search<'_> {
+        // KataGo `Board::Board()`: the default size, 19.
+        let board = Board::new(MAX_LEN, MAX_LEN).expect("the default board size");
+        let hist = BoardHistory::new(
+            &board,
+            Player::Black,
+            Rules::default(),
+            0,
+            BoardHistoryModes::default(),
+        );
+        let mut search = Search::new(
+            self.default_params.clone(),
+            &self.evaluator,
+            Player::Black,
+            &board,
+            &hist,
+            false,
+        );
+        search.set_human_evaluator(self.human_evaluator.as_ref());
+        search
+    }
+
+    /// Searches one job on `search` and gives its answer, or `None` if the search was stopped
+    /// before it had results. `bot_seed` and `num_searches_begun` are the analysis thread's
     /// (KataGo `searchRandSeed` and `Search::numSearchesBegun`, counting this search), and
     /// `stop` stops the search. Answers during the search go to `respond`. KataGo
     /// `analysis.cpp` `analysisLoop` and `reportAnalysis`.
     pub(crate) fn analyze(
         &self,
+        search: &mut Search<'_>,
         job: &Job,
         bot_seed: &str,
         num_searches_begun: u64,
         stop: &Arc<AtomicBool>,
-        respond: &mut dyn FnMut(Value),
+        respond: &mut (dyn FnMut(Value) + Send),
     ) -> Option<Value> {
         let request = &job.request;
         let perspective = job.perspective;
@@ -125,19 +166,15 @@ impl Analyzer {
             || request.include_ownership_stdev
             || request.include_moves_ownership
             || request.include_moves_ownership_stdev;
-        let mut search = Search::new(
-            params,
-            &self.evaluator,
-            request.next_pla,
-            &request.board,
-            &request.hist,
-            always_include_owner_map,
-        );
-        search.set_human_evaluator(self.human_evaluator.as_ref());
+        // The order of KataGo's `analysisLoop`.
+        search.set_position(request.next_pla, &request.board, &request.hist);
+        search.set_always_include_owner_map(always_include_owner_map);
+        search.set_params(params);
         search.set_avoid_move_until_by_loc(
             request.avoid_move_until_by_loc_black.clone(),
             request.avoid_move_until_by_loc_white.clone(),
         );
+        search.set_root_focus(Arc::clone(&request.focus));
         search.set_rand_seed(bot_seed, num_searches_begun);
         search.set_stop(Arc::clone(stop));
         let options = AnalysisOptions {
@@ -165,7 +202,7 @@ impl Analyzer {
         if let Err(e) = search.run_with_reports(reports) {
             return Some(error_for_id(&request.id, "", &e.to_string()));
         }
-        answer_json(request, &search, options, false)
+        answer_json(request, search, options, false)
     }
 }
 
@@ -332,6 +369,12 @@ impl RequestHandler {
         input: &mut Map<String, Value>,
         respond: &mut impl FnMut(Value),
     ) {
+        if self.settings.warn_unused_fields
+            && let Err(e) = check_typos(action, input)
+        {
+            respond(field_error(id, &e));
+            return;
+        }
         match action {
             "query_version" => {
                 input.insert("version".to_owned(), KATAGO_VERSION.into());
@@ -349,33 +392,10 @@ impl RequestHandler {
                     }
                 }
             }
-            "terminate" => {
-                if !input.get("terminateId").is_some_and(Value::is_string) {
-                    respond(error_for_id(
-                        id,
-                        "terminateId",
-                        "Requests for a terminate action must have a string \"terminateId\" field",
-                    ));
+            "terminate" | "terminate_all" | "set_focus" => {
+                if let Err(e) = self.change_open_requests(action, input, respond) {
+                    respond(field_error(id, &e));
                     return;
-                }
-                let Ok(turns) = parse_turn_numbers(input) else {
-                    respond(error_for_id(id, "turnNumbers", BAD_TURN_NUMBERS));
-                    return;
-                };
-                let terminate_id = input["terminateId"].as_str().unwrap_or_default();
-                self.terminate(Some(terminate_id), turns.as_deref(), respond);
-                if let Some(b) = &self.benchmark {
-                    b.terminate(Some(terminate_id));
-                }
-            }
-            "terminate_all" => {
-                let Ok(turns) = parse_turn_numbers(input) else {
-                    respond(error_for_id(id, "turnNumbers", BAD_TURN_NUMBERS));
-                    return;
-                };
-                self.terminate(None, turns.as_deref(), respond);
-                if let Some(b) = &self.benchmark {
-                    b.terminate(None);
                 }
             }
             // This engine's own action (DIFFERENCES.md): answered from its own thread.
@@ -387,7 +407,7 @@ impl RequestHandler {
                 return;
             }
             _ => {
-                respond(error(UNKNOWN_ACTION));
+                respond(error_for_id(id, "action", UNKNOWN_ACTION));
                 return;
             }
         }
@@ -396,30 +416,45 @@ impl RequestHandler {
 }
 
 impl RequestHandler {
+    /// The actions on the open requests: `terminate`, `terminate_all` and `set_focus`.
+    fn change_open_requests(
+        &self,
+        action: &str,
+        input: &Map<String, Value>,
+        respond: &mut impl FnMut(Value),
+    ) -> Result<(), FieldError> {
+        if action == "set_focus" {
+            let focus = SetFocus::parse(input)?;
+            return match &self.dispatch {
+                Some(dispatch) => dispatch
+                    .set_focus(&focus)
+                    .map_err(|e| ("focusMoves".to_owned(), e)),
+                None => Ok(()),
+            };
+        }
+        let id = match action {
+            "terminate" => Some(target_id(input, action, "terminateId")?),
+            _ => None,
+        };
+        let turns = turn_numbers(input, "terminate")?;
+        self.terminate(id.as_deref(), turns.as_deref(), respond);
+        if let Some(b) = &self.benchmark {
+            b.terminate(id.as_deref());
+        }
+        Ok(())
+    }
+
     /// Terminates the open requests with the id, or all if `None`, and with one of the turn
     /// numbers if given. KataGo's `terminate` and `terminate_all` actions.
-    fn terminate(&self, id: Option<&str>, turns: Option<&[i64]>, respond: &mut impl FnMut(Value)) {
+    fn terminate(&self, id: Option<&str>, turns: Option<&[i32]>, respond: &mut impl FnMut(Value)) {
         let Some(dispatch) = &self.dispatch else {
             return;
         };
         dispatch.terminate(
-            |r| {
-                id.is_none_or(|id| r.id == id)
-                    && turns.is_none_or(|t| {
-                        i64::try_from(r.turn_number).is_ok_and(|turn| t.contains(&turn))
-                    })
-            },
+            |r| id.is_none_or(|id| r.id == id) && turn_matches(turns, r.turn_number),
             respond,
         );
     }
-}
-
-/// Reads the optional `turnNumbers` field as nlohmann::json `get<vector<int>>` does.
-fn parse_turn_numbers(input: &Map<String, Value>) -> Result<Option<Vec<i64>>, ()> {
-    input
-        .get("turnNumbers")
-        .map(|v| crate::query::json_int64_array(v).ok_or(()))
-        .transpose()
 }
 
 /// The start of KataGo's message for a line that is not JSON.
@@ -438,17 +473,22 @@ fn parse_error_text(e: &serde_json::Error) -> String {
     )
 }
 
-/// An error line without an id. KataGo 1.18.1 `analysis.cpp` `reportError`.
+/// An error line without an id. KataGo 1.19.0 `analysis.cpp` `reportError`.
 fn error(message: &str) -> Value {
     serde_json::json!({ "error": message })
 }
 
-/// An error line for a request. KataGo 1.18.1 `analysis.cpp` `reportErrorForId`.
+/// An error line for a request. KataGo 1.19.0 `analysis.cpp` `reportErrorForId`.
 pub(crate) fn error_for_id(id: &str, field: &str, message: &str) -> Value {
     serde_json::json!({ "id": id, "field": field, "error": message })
 }
 
-/// A warning line for a request. KataGo 1.18.1 `analysis.cpp` `reportWarningForId`.
+/// An error line for a bad field of a request.
+fn field_error(id: &str, (field, message): &FieldError) -> Value {
+    error_for_id(id, field, message)
+}
+
+/// A warning line for a request. KataGo 1.19.0 `analysis.cpp` `reportWarningForId`.
 pub(crate) fn warning_for_id(id: &str, field: &str, message: &str) -> Value {
     serde_json::json!({ "id": id, "field": field, "warning": message })
 }
@@ -477,7 +517,7 @@ mod tests {
         assert_eq!(
             run(r#" {"id":"v","action":"query_version","extra":[1.0]} "#),
             [
-                r#"{"action":"query_version","extra":[1.0],"git_hash":"92ee95c0a4b25fec214da00951ab69e97e207729","id":"v","version":"1.18.1"}"#
+                r#"{"action":"query_version","extra":[1.0],"git_hash":"c246917335c8537714dcbf5b07a833d1a4552c4f","id":"v","version":"1.19.0"}"#
             ]
         );
     }
@@ -490,20 +530,5 @@ mod tests {
             r#"{"error":"[json.exception.parse_error.101] parse error at line 1, column "#
         ));
         assert!(out[0].ends_with(r#" - could not parse input line as json request: garbage"}"#));
-    }
-
-    #[test]
-    fn turn_numbers_accept_what_nlohmann_converts() {
-        let ok = |s: &str| {
-            let v: Value = serde_json::from_str(s).unwrap();
-            parse_turn_numbers(v.as_object().unwrap())
-        };
-        assert_eq!(ok(r#"{}"#), Ok(None));
-        assert_eq!(
-            ok(r#"{"turnNumbers":[1,2.7,true]}"#),
-            Ok(Some(vec![1, 2, 1]))
-        );
-        assert_eq!(ok(r#"{"turnNumbers":[1,"2"]}"#), Err(()));
-        assert_eq!(ok(r#"{"turnNumbers":3}"#), Err(()));
     }
 }

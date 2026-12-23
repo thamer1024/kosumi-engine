@@ -1,4 +1,4 @@
-//! A check that this device computes the nets as KataGo 1.18.1 does, and how fast, callable
+//! A check that this device computes the nets as KataGo 1.19.0 does, and how fast, callable
 //! without `cargo test`: for a test app on an iPad or an Android device, where tests cannot
 //! run. It is the comparison of `tests/compare_rawnn.rs`: the positions of
 //! `tests/data/rawnn/positions.txt`, evaluated once each, against KataGo's GTP `kata-raw-nn`
@@ -367,6 +367,43 @@ fn fp16_backend_factor(backend: BackendKind) -> f32 {
     1.0
 }
 
+/// `model` on `backend`, with TensorRT's and OpenCL's files under the first of `dirs` and, on
+/// Metal, the models compiled for Core ML in the second.
+fn load(
+    model: &Path,
+    backend: BackendKind,
+    precision: WeightPrecision,
+    (home_data_dir, coreml_dir): (Option<&Path>, Option<&Path>),
+) -> Result<NNEvaluator, crate::nn::desc::ModelError> {
+    #[cfg(feature = "metal")]
+    if backend == BackendKind::Metal
+        && let Some(dir) = coreml_dir
+    {
+        let desc = crate::nn::desc::ModelDesc::load(model)?;
+        // Without a config there is no `nnMaxBatchSize`, so KataGo 1.19.0 pads.
+        return NNEvaluator::new_metal(
+            &desc,
+            NN_LEN,
+            NN_LEN,
+            precision == WeightPrecision::F16,
+            crate::nn::metal::PadBatch::Fixed,
+            None,
+            crate::nn::metal::NeuralEngineUse {
+                coreml_dir: Some(dir.to_path_buf()),
+                devices: None,
+                mix_by_default: false,
+                use_fused: None,
+                exact_board: false,
+            },
+        );
+    }
+    let _ = coreml_dir;
+    match home_data_dir {
+        Some(home) => NNEvaluator::load_on_in(model, NN_LEN, NN_LEN, backend, precision, home),
+        None => NNEvaluator::load_on(model, NN_LEN, NN_LEN, backend, precision),
+    }
+}
+
 /// Milliseconds per evaluation of an empty 19×19 board, over `n` evaluations after one.
 ///
 /// # Errors
@@ -401,12 +438,48 @@ pub fn time_evaluations(
     Ok(start.elapsed().as_secs_f64() * 1000.0 / f64::from(n.max(1)))
 }
 
+/// The OpenCL platforms and devices on this machine, as KataGo logs them, and each device's
+/// version and whether it computes in fp16, one a line. Nothing is tuned or run on them, so a
+/// device can be looked at before the OpenCL backend, whose first start tunes, is tried.
+///
+/// # Errors
+///
+/// The OpenCL library could not be loaded, with the reason for each name tried, or a call to
+/// it failed.
+///
+/// # Examples
+///
+/// ```no_run
+/// match kosumi_engine::selfcheck::opencl_devices() {
+///     Ok(lines) => lines.iter().for_each(|line| println!("{line}")),
+///     Err(why) => println!("{why}"),
+/// }
+/// ```
+#[cfg(feature = "opencl")]
+pub fn opencl_devices() -> Result<Vec<String>, String> {
+    use crate::nn::opencl::{ffi, helpers::DeviceInfo};
+
+    ffi::api()?;
+    let mut lines = Vec::new();
+    let devices = DeviceInfo::get_all_device_infos_on_system(&mut |line| lines.push(line))
+        .map_err(|e| e.to_string())?;
+    lines.extend(devices.iter().map(|d| {
+        format!(
+            "Device {}: {}, cl_khr_fp16: {}",
+            d.gpu_idx, d.open_cl_version, d.supports_fp16_compute
+        )
+    }));
+    Ok(lines)
+}
+
 /// Checks [`CASES`] on `backend` with the weights in `precision`, and reports each model's
 /// device, loading time, largest differences from KataGo, and time per evaluation, as text to
 /// send back. The models are in `model_dir`, KataGo's evaluations in `data_dir`
 /// (`tests/data/rawnn`). A model whose file is missing is reported and skipped. `fp16` says
 /// whether the backend computes in fp16, which takes each case's slack. TensorRT's engines
 /// and OpenCL's tune files go under `home_data_dir`, or KataGo's default directory with `None`.
+/// On Metal, a model compiled for Core ML in `coreml_dir` runs on the Neural Engine, as the
+/// config's `coremlModelDir` has it.
 #[must_use]
 pub fn run(
     model_dir: &Path,
@@ -414,7 +487,7 @@ pub fn run(
     backend: BackendKind,
     precision: WeightPrecision,
     fp16: bool,
-    home_data_dir: Option<&Path>,
+    (home_data_dir, coreml_dir): (Option<&Path>, Option<&Path>),
 ) -> String {
     let mut report = format!(
         "kosumi-engine {} self-check: backend {backend:?}, weights {precision:?}, fp16 {fp16}\n",
@@ -439,7 +512,7 @@ pub fn run(
             data_dir,
             &positions,
             (backend, precision, fp16),
-            home_data_dir,
+            (home_data_dir, coreml_dir),
         );
         if line.starts_with("FAIL") {
             failed += 1;
@@ -466,7 +539,7 @@ fn check_case(
     data_dir: &Path,
     positions: &str,
     (backend, precision, fp16): (BackendKind, WeightPrecision, bool),
-    home_data_dir: Option<&Path>,
+    dirs: (Option<&Path>, Option<&Path>),
 ) -> String {
     let name = case.model_file;
     let model = model_dir.join(name);
@@ -482,11 +555,7 @@ fn check_case(
             .transpose()
             .map_err(|_| "unknown profile".to_owned())?;
         let start = Instant::now();
-        let eval = match home_data_dir {
-            Some(home) => NNEvaluator::load_on_in(&model, NN_LEN, NN_LEN, backend, precision, home),
-            None => NNEvaluator::load_on(&model, NN_LEN, NN_LEN, backend, precision),
-        }
-        .map_err(|e| e.to_string())?;
+        let eval = load(&model, backend, precision, dirs).map_err(|e| e.to_string())?;
         let load = start.elapsed().as_secs_f64();
         let slack = if fp16 {
             case.fp16_slack * fp16_backend_factor(backend)
