@@ -11,6 +11,8 @@ mod cpu_simd;
 pub(crate) mod cuda;
 pub(crate) mod desc;
 pub mod eval;
+#[cfg(test)]
+pub(crate) mod faulty_net_tests;
 #[cfg(feature = "wgpu")]
 pub(crate) mod gpu;
 pub mod inputs;

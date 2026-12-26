@@ -19,6 +19,7 @@ mod json_fields;
 mod json_format;
 mod messages;
 pub mod nn;
+mod panics;
 mod query;
 pub mod search;
 pub mod selfcheck;

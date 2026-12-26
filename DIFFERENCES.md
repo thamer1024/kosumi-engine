@@ -68,6 +68,12 @@ ROCm, Core ML, and `katago tuner` as a command (the OpenCL tuner itself is porte
   rejected. The integer `-0` is read as the float `-0.0`, so an integer field refuses it. A
   failing network evaluation is returned as an error rather than ending the process. A human
   model without an initialized `humanSLProfile` gives KataGo's message as an error answer.
+- **Panics.** Where an exception on one of KataGo's threads ends the program, a panic while a
+  request is analyzed, in the search or in the net, is answered with an error for that request's
+  `id` (`the analysis panicked: ...`, `the net's evaluation panicked: ...`), and so is one in a
+  benchmark. The next request is searched anew, on a net made anew if it was the net that
+  panicked; while the net keeps failing, every request that needs it gets an error. The panic hook
+  is called as usual. This needs `panic = "unwind"`, Rust's default, in the app's build.
 
 ## The `benchmark` action
 

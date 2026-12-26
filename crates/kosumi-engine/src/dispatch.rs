@@ -11,11 +11,12 @@ use std::thread::JoinHandle;
 
 use serde_json::Value;
 
-use crate::analysis::Analyzer;
+use crate::analysis::{Analyzer, error_for_id};
 use crate::focus_request::SetFocus;
 use crate::game::board::{Loc, Player};
 use crate::game::location;
 use crate::json_format::to_katago_json;
+use crate::panics;
 use crate::query::{AnalyzeRequest, bad_location};
 use crate::search::params::SearchParams;
 
@@ -250,7 +251,8 @@ pub(crate) fn start(
     Ok((dispatch, threads))
 }
 
-/// One analysis thread. KataGo `analysisLoop`.
+/// One analysis thread. KataGo `analysisLoop`. A request whose analysis panics is answered with
+/// an error, and the next is searched anew (KataGo stops the program instead).
 fn analysis_loop(
     analyzer: &Analyzer,
     dispatch: &Dispatch,
@@ -288,10 +290,18 @@ fn analysis_loop(
                 stop.store(true, Ordering::Release);
             }
             num_searches_begun += 1;
-            let search = &mut search;
-            let answer = analyzer.analyze(search, &job, seed, num_searches_begun, stop, &mut |v| {
-                // The writer only stops after the analysis threads, so this cannot fail.
-                let _ = tx.send(to_katago_json(&v));
+            let answer = panics::catch(|| {
+                let search = &mut search;
+                analyzer.analyze(search, &job, seed, num_searches_begun, stop, &mut |v| {
+                    // The writer only stops after the analysis threads, so this cannot fail.
+                    let _ = tx.send(to_katago_json(&v));
+                })
+            })
+            .unwrap_or_else(|panic| {
+                // The panic may have left the old search half changed.
+                search = analyzer.new_search();
+                let message = format!("the analysis panicked: {panic}");
+                Some(error_for_id(&job.request.id, "", &message))
             });
             let answer = answer.or_else(|| {
                 // KataGo writes nothing when a search without results was not terminated,
@@ -307,5 +317,93 @@ fn analysis_loop(
         // KataGo: "Free up bot resources in case it's a while before we do more search".
         search.clear_search();
         lock(&dispatch.open).remove(&job.internal_id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::analysis::RequestHandler;
+    use crate::config::Config;
+    use crate::nn::faulty_net_tests::{Run, evaluator_9x9};
+    use crate::query::QuerySettings;
+
+    /// Sends a query of far more visits than a test can wait for, then `after` small ones, to
+    /// one analysis thread with three search threads on a net that runs as `how` says, and
+    /// gives the answers once the threads have ended.
+    fn answers(how: fn(usize) -> Run, after: usize) -> Vec<Value> {
+        let config = Config::parse_str("").unwrap();
+        let settings = QuerySettings::from_config(&config, 8).unwrap();
+        let analyzer = Arc::new(Analyzer {
+            evaluator: evaluator_9x9(how),
+            human_evaluator: None,
+            config,
+            default_params: SearchParams {
+                num_threads: 3,
+                ..SearchParams::default()
+            },
+            default_perspective: None,
+            has_human_model: false,
+            models: Vec::new(),
+            prevent_encore: true,
+        });
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (dispatch, threads) = start(&analyzer, vec!["seed".to_owned()], &tx).unwrap();
+        let with = Some((analyzer, Arc::clone(&dispatch)));
+        let mut handler = RequestHandler::new(Vec::new(), settings, with, None);
+        let visits = std::iter::once(1_i64 << 50).chain(std::iter::repeat_n(5, after));
+        for (id, visits) in visits.enumerate() {
+            let query = format!(
+                r#"{{"id":"{id}","moves":[],"rules":"japanese","komi":6.5,"boardXSize":9,"boardYSize":9,"maxVisits":{visits}}}"#
+            );
+            handler.handle_line(&query, &mut |v| panic!("refused: {v}"));
+        }
+        dispatch.close();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        assert!(lock(&dispatch.open).is_empty());
+        drop(tx);
+        rx.iter()
+            .map(|line| serde_json::from_str(&line).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn a_request_whose_analysis_panics_gets_an_error_and_the_next_its_answer() {
+        let answers = answers(
+            |run| match run {
+                20 => Run::GivesNothing,
+                _ => Run::Well,
+            },
+            2,
+        );
+        assert_eq!(answers.len(), 3, "{answers:?}");
+        assert_eq!(answers[0]["id"], "0");
+        let error = answers[0]["error"].as_str().unwrap();
+        assert!(error.starts_with("the analysis panicked: "), "{error}");
+        for (answer, id) in answers[1..].iter().zip(["1", "2"]) {
+            assert_eq!(answer["id"], id);
+            assert!(answer["rootInfo"]["visits"].as_i64().unwrap() >= 5);
+        }
+    }
+
+    #[test]
+    fn every_request_gets_an_error_when_the_net_panics_from_then_on() {
+        let answers = answers(
+            |run| match run {
+                0..20 => Run::Well,
+                _ => Run::Panics,
+            },
+            2,
+        );
+        assert_eq!(answers.len(), 3, "{answers:?}");
+        for (answer, id) in answers.iter().zip(["0", "1", "2"]) {
+            assert_eq!(answer["id"], id);
+            assert_eq!(
+                answer["error"],
+                "the net's evaluation panicked: the device is gone"
+            );
+        }
     }
 }

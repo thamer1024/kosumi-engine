@@ -541,7 +541,11 @@ impl NNEvaluator {
     }
 
     /// An evaluator on an opened device.
-    fn on_context(context: Arc<dyn ComputeContext>, nn_x_len: usize, nn_y_len: usize) -> Self {
+    pub(super) fn on_context(
+        context: Arc<dyn ComputeContext>,
+        nn_x_len: usize,
+        nn_y_len: usize,
+    ) -> Self {
         Self {
             model: context.model_header().clone(),
             context,

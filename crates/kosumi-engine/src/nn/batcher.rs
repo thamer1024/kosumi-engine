@@ -19,6 +19,7 @@ use super::inputs::SYMMETRY_NOT_SPECIFIED;
 use super::profile::{self, Steps};
 use super::symmetry::{NUM_SYMMETRIES, TensorShape, copy_inputs_with_symmetry};
 use crate::core::rand::Rand;
+use crate::panics;
 
 /// The stack of each NN server thread: 8 MB, which KataGo 1.18.1's server threads get on
 /// Windows (the executable's `/STACK:8388608`, `cpp/CMakeLists.txt`) and on Linux (the default
@@ -437,7 +438,7 @@ impl Drop for Batcher {
         self.shared.waiting_for_finish.notify_all();
         self.shared.ready.notify_all();
         for t in self.threads.drain(..) {
-            // A server thread that panicked has already answered nobody; nothing to add here.
+            // `serve` catches the panics of evaluations; the start reports one while starting.
             let _ = t.join();
         }
     }
@@ -486,8 +487,8 @@ fn take_batch(shared: &Shared) -> Option<Vec<Arc<Request>>> {
 }
 
 /// Server thread `index`, from its first `handle` on. KataGo `NNEvaluator::serve`. A handle
-/// whose run failed is dropped, and the next batch makes another (KataGo stops the program
-/// instead).
+/// whose run failed or panicked is dropped, and the next batch makes another (KataGo stops the
+/// program instead), so the thread always answers its batch and lives until the queue closes.
 fn serve(shared: &Shared, handle: Box<dyn ComputeHandle>, index: usize, rand: &mut Rand) {
     let mut handle = Slot {
         handle: Some(handle),
@@ -517,7 +518,12 @@ fn serve(shared: &Shared, handle: Box<dyn ComputeHandle>, index: usize, rand: &m
                 s => s,
             })
             .collect();
-        let results = run_batch(shared, &mut handle, &batch, &symmetries);
+        // A panic drops the handle, which `run_or_drop` had taken out of the slot.
+        let results = panics::catch(|| run_batch(shared, &mut handle, &batch, &symmetries))
+            .unwrap_or_else(|panic| {
+                let error = BackendError(format!("the net's evaluation panicked: {panic}"));
+                vec![Err(error); batch.len()]
+            });
         shared.batches.fetch_add(1, Ordering::Relaxed);
         let ran = Instant::now();
         for ((request, result), &symmetry) in batch.iter().zip(results).zip(&symmetries) {
@@ -683,6 +689,8 @@ mod tests {
         fails_to_make: Option<usize>,
         /// A global input of this value fails its batch.
         fails_to_run: Option<f32>,
+        /// A global input of this value makes the run of its batch panic.
+        panics_to_run: Option<f32>,
         warmup_config: WarmupConfig,
         /// Every batch run: its size, and whether it was in warmup mode.
         runs: Mutex<Vec<(usize, bool)>>,
@@ -699,6 +707,7 @@ mod tests {
                 live: AtomicUsize::new(0),
                 fails_to_make: None,
                 fails_to_run: None,
+                panics_to_run: None,
                 warmup_config: WarmupConfig::default(),
                 runs: Mutex::new(Vec::new()),
                 startups_at_once: AtomicUsize::new(0),
@@ -767,6 +776,8 @@ mod tests {
             {
                 return Err(BackendError("device lost".to_owned()));
             }
+            let panics = |&g: &f32| Some(g) == self.fake.panics_to_run;
+            assert!(!input.global.iter().any(panics), "device gone");
             let area = input.x_len * input.y_len;
             let rows = |n: usize| -> Vec<f32> {
                 input
@@ -882,6 +893,35 @@ mod tests {
         assert_eq!(out.value, vec![2.0; 3]);
         assert_eq!(fake.made.load(Ordering::SeqCst), 2);
         assert_eq!(fake.live.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_run_that_panics_answers_its_whole_batch_and_the_thread_goes_on() {
+        let fake = Arc::new(Fake {
+            panics_to_run: Some(7.0),
+            ..Fake::new()
+        });
+        let batcher = start(&fake, 1).unwrap();
+        let panicked = BackendError("the net's evaluation panicked: device gone".to_owned());
+        std::thread::scope(|scope| {
+            for _ in 0..16 {
+                scope.spawn(|| {
+                    let error = batcher.evaluate(&small_input(&[7.0]), 0).unwrap_err();
+                    assert_eq!(error, panicked);
+                });
+            }
+        });
+        assert!(
+            fake.largest.load(Ordering::SeqCst) > 1,
+            "a batch of several"
+        );
+        let (out, _) = batcher.evaluate(&small_input(&[1.0]), 0).unwrap();
+        assert_eq!(out.value, vec![2.0; 3]);
+        assert_eq!(fake.live.load(Ordering::SeqCst), 1, "the old handles freed");
+        // Nothing is left under way, for which a search thread would wait.
+        batcher.wait_for_next_nn_eval_if_any();
+        drop(batcher);
+        assert_eq!(fake.live.load(Ordering::SeqCst), 0, "the thread ended");
     }
 
     #[test]

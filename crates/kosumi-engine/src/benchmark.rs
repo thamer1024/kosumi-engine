@@ -30,6 +30,7 @@ use crate::json_format::to_katago_json;
 use crate::nn::backend::{BackendKind, BatchPolicy};
 use crate::nn::eval::NNEvaluator;
 use crate::nn::net_header::Net;
+use crate::panics;
 use crate::search::params::SearchParams;
 use crate::search::searcher::Search;
 use crate::trials::Trials;
@@ -846,14 +847,20 @@ impl BenchmarkRunner {
                     // The writer stops only after this thread is joined.
                     let _ = tx.send(to_katago_json(&v));
                 };
-                run(
-                    &setup,
-                    &thread_id,
-                    &input,
-                    &request,
-                    &thread_stop,
-                    &mut send,
-                );
+                let ran = panics::catch(|| {
+                    run(
+                        &setup,
+                        &thread_id,
+                        &input,
+                        &request,
+                        &thread_stop,
+                        &mut send,
+                    );
+                });
+                if let Err(panic) = ran {
+                    let message = format!("the benchmark panicked: {panic}");
+                    send(error_for_id(&thread_id, "", &message));
+                }
             });
         match spawned {
             Ok(thread) => {
@@ -1026,6 +1033,29 @@ mod tests {
         // Ended, it is not held against it.
         assert!(open().stopped(other.label()).is_none());
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_benchmark_that_panics_answers_an_error_and_another_can_start() {
+        let mut setup = setup_started_on("the engine's own");
+        setup.make_evaluator = Box::new(|_, _, _, _| panic!("no device"));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let runner = BenchmarkRunner::new(setup, tx);
+        for id in ["a", "b"] {
+            runner.start(id, &Map::new(), &mut |v| panic!("refused: {v}"));
+            let answer: Value = serde_json::from_str(&rx.recv().unwrap()).unwrap();
+            assert_eq!(answer["id"], id);
+            assert_eq!(answer["error"], "the benchmark panicked: no device");
+            // The thread ends just after its answer.
+            while lock(&runner.running)
+                .as_ref()
+                .is_some_and(|r| !r.thread.is_finished())
+            {
+                std::thread::yield_now();
+            }
+        }
+        runner.finish();
+        assert!(rx.recv().is_err(), "one answer each");
     }
 
     #[test]

@@ -226,6 +226,18 @@ impl Drop for SetDoneOnDrop<'_> {
     }
 }
 
+/// Stops the search threads when dropped by a panic, whose search gives no answer, instead of
+/// letting the others go on to the search's limits. Not in KataGo, where it ends the program.
+struct StopOnPanic<'a>(&'a AtomicBool);
+
+impl Drop for StopOnPanic<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
 /// The child chosen to descend to. The outputs of KataGo `Search::selectBestChildToDescend`.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Selection {
@@ -582,6 +594,7 @@ impl<'a> Search<'a> {
         let this = &*self;
         let error: Mutex<Option<EvalError>> = Mutex::new(None);
         let run_thread = |thread_idx: usize| {
+            let _stop = StopOnPanic(&shared.should_stop_now);
             let idx = i32::try_from(thread_idx).expect("few threads");
             if let Err(e) = this.search_loop(idx, &shared) {
                 // KataGo's search threads rethrow, ending the program; here the first error
@@ -599,7 +612,11 @@ impl<'a> Search<'a> {
                 let search_done = SearchDone::default();
                 std::thread::scope(|scope| {
                     let done = &search_done;
-                    scope.spawn(move || this.callback_loop(&mut reports, done));
+                    let should_stop_now = &shared.should_stop_now;
+                    scope.spawn(move || {
+                        let _stop = StopOnPanic(should_stop_now);
+                        this.callback_loop(&mut reports, done);
+                    });
                     // Also when a search thread panics, so that the reports' thread ends.
                     let _set_done = SetDoneOnDrop(done);
                     this.threads.perform(num_additional, &run_thread);
@@ -1900,6 +1917,31 @@ mod tests {
         kept.set_always_include_owner_map(false);
         kept.set_params(p);
         assert_eq!(answer(&mut kept), expected);
+    }
+
+    /// Without it the other threads would go on to the visits asked for, far more than a test
+    /// can wait for.
+    #[test]
+    fn a_panic_on_one_thread_stops_the_others() {
+        use crate::nn::faulty_net_tests::{Run, evaluator_9x9 as faulty_9x9};
+        let (board, hist) = empty_9x9(Player::Black);
+        let run = |evaluator: &NNEvaluator, reports: Option<DuringSearchReports<'_>>| {
+            let p = params(3, 1 << 50);
+            let mut search = Search::new(p, evaluator, Player::Black, &board, &hist, false);
+            crate::panics::catch(|| search.run_with_reports(reports))
+        };
+        let on_a_search_thread = faulty_9x9(|run| match run {
+            20 => Run::GivesNothing,
+            _ => Run::Well,
+        });
+        assert!(run(&on_a_search_thread, None).is_err());
+        let in_a_report = faulty_9x9(|_| Run::Well);
+        let reports = DuringSearchReports {
+            first_after: 0.001,
+            period: 0.001,
+            report: &mut |_| panic!("the report failed"),
+        };
+        assert!(run(&in_a_report, Some(reports)).is_err());
     }
 
     #[test]
